@@ -1,0 +1,25 @@
+# Secrets & Databases
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+
+# Python & Virtual Environment
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Offline Models & Runtime Generated Media
+vosk-model*/
+uploads/
+clips/
+static/
+temp/
+*.mp4
+!ShortLoom.ai_logo_animation_video_1080p.mp4
+*.wav
+*.mp3
+*.m4a
+*.log

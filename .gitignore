@@ -1,0 +1,61 @@
+# Secrets & Environment Variables
+.env
+.env.*
+backend/.env
+backend/.env.*
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Python & Virtual Environments
+venv/
+.venv/
+env/
+ENV/
+backend/venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Offline ML Models (Download via DEPLOYMENT.md instructions)
+vosk-model*/
+backend/vosk-model*/
+*.h5
+*.pb
+*.ckpt
+
+# Generated Media, User Uploads & Runtime Cache
+uploads/
+static/
+backend/uploads/
+backend/clips/
+backend/static/
+temp/
+*.mp4
+!backend/ShortLoom.ai_logo_animation_video_1080p.mp4
+*.avi
+*.mov
+*.mkv
+*.wmv
+*.flv
+*.wav
+*.mp3
+*.m4a
+
+# Node / Frontend Build Artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+
+# IDE, OS & Agent Cache
+.vscode/
+.idea/
+.qodo/
+.DS_Store
+Thumbs.db
+*.log
+*.local
