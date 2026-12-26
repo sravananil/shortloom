@@ -1,6 +1,7 @@
 # Secrets & Databases
 .env
 .env.*
+!.env.production.example
 *.db
 *.sqlite
 *.sqlite3

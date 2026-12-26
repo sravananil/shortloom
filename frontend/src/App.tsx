@@ -3,13 +3,15 @@ import {
   API_BASE_URL,
   AccountProfile,
   fetchAccountProfile,
-  upgradeAccountPlan,
   isLoggedIn,
   getCurrentUser,
   logout,
   getTokens,
   refreshTokenIfNeeded,
   makeAuthenticatedRequest,
+  getPrivateWorkspaceToken,
+  verifyPrivateWorkspaceSession,
+  logoutPrivateWorkspace,
 } from './auth';
 import {
   Upload,
@@ -39,10 +41,15 @@ import {
   Flame,
   Cpu,
   Wrench,
+  Lock,
+  ShieldCheck,
+  Headphones,
 } from 'lucide-react';
 import { FaWhatsapp, FaTelegram, FaTwitter, FaLink } from "react-icons/fa";
-import shortloomLogo from './assets/shortloom_logo_blue.png';
-import { trackEvent, EventType, initAnalytics } from './analytics';
+import editorsHallLogo from './assets/editoshall logo.png';
+import SupportCenterPage from './components/SupportCenterPage';
+import ProWaitlistModal from './components/ProWaitlistModal';
+import PrivateAdminDashboard from './components/PrivateAdminDashboard';
 import {
   AIModelOption,
   DEFAULT_AI_MODELS,
@@ -52,6 +59,7 @@ import {
   formatModelQuotaOption,
 } from './types/ai';
 import ToolsHubPage from './components/ToolsHubPage';
+import PrivateWorkspaceAuthModal from './components/PrivateWorkspaceAuthModal';
 
 import AuthSplitScreen from "./components/AuthSplitScreen";
 import EnhancedGeneratedShorts from './components/EnhancedGeneratedShorts';
@@ -113,7 +121,7 @@ const ThemeContext = React.createContext<{
   toggleTheme: () => void;
 }>({
   isDark: false,
-  toggleTheme: () => {},
+  toggleTheme: () => { },
 });
 
 // VideoProcessingOptions Component
@@ -153,7 +161,7 @@ const VideoProcessingOptions: React.FC<{
           setAiModels(data.models);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, []);
 
   const handleFetchLivePreview = async (forceRefresh = true) => {
@@ -264,24 +272,22 @@ const VideoProcessingOptions: React.FC<{
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className={`max-w-2xl w-full rounded-2xl shadow-2xl max-h-[90vh] overflow-y-auto  ${
-        isDark ? 'bg-gray-800 border border-gray-700' : 'bg-white border border-gray-200'
-      }`}>
+      <div className={`max-w-2xl w-full rounded-2xl shadow-2xl max-h-[90vh] overflow-y-auto  ${isDark ? 'bg-gray-800 border border-gray-700' : 'bg-white border border-gray-200'
+        }`}>
         {/* Header */}
         <div className="flex items-center justify-between p-6 border-b border-gray-200 dark:border-gray-700">
           <div>
-            <h2 className={`text-2xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}> 
+            <h2 className={`text-2xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>
               Processing Options
             </h2>
-            <p className={`text-sm mt-1 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}> 
+            <p className={`text-sm mt-1 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
               Customize how you want your video processed
             </p>
           </div>
           <button
             onClick={onCancel}
-            className={`p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 ${
-              isDark ? 'text-gray-400' : 'text-gray-600'
-            }`}
+            className={`p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 ${isDark ? 'text-gray-400' : 'text-gray-600'
+              }`}
           >
             <X className="w-5 h-5" />
           </button>
@@ -290,14 +296,14 @@ const VideoProcessingOptions: React.FC<{
         <div className="p-6 space-y-8">
           {/* File Info or YouTube Info */}
           {uploadedFile && (
-            <div className={`p-4 rounded-lg ${isDark ? 'bg-gray-700' : 'bg-gray-50'}`}> 
+            <div className={`p-4 rounded-lg ${isDark ? 'bg-gray-700' : 'bg-gray-50'}`}>
               <div className="flex items-center space-x-3">
                 <Play className="w-5 h-5 text-purple-500" />
                 <div>
-                  <p className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}> 
+                  <p className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}>
                     {uploadedFile.name}
                   </p>
-                  <p className={`text-sm ${isDark ? 'text-gray-400' : 'text-gray-600'}`}> 
+                  <p className={`text-sm ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
                     {(uploadedFile.size / (1024 * 1024)).toFixed(1)} MB
                   </p>
                 </div>
@@ -305,14 +311,14 @@ const VideoProcessingOptions: React.FC<{
             </div>
           )}
           {youtubeUrl && (
-            <div className={`p-4 rounded-lg ${isDark ? 'bg-gray-700' : 'bg-gray-50'}`}> 
+            <div className={`p-4 rounded-lg ${isDark ? 'bg-gray-700' : 'bg-gray-50'}`}>
               <div className="flex items-center space-x-3">
                 <Play className="w-5 h-5 text-purple-500" />
                 <div>
-                  <p className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}> 
+                  <p className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}>
                     YouTube Import
                   </p>
-                  <p className={`text-sm break-all ${isDark ? 'text-gray-400' : 'text-gray-600'}`}> 
+                  <p className={`text-sm break-all ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
                     {youtubeUrl}
                   </p>
                 </div>
@@ -323,7 +329,7 @@ const VideoProcessingOptions: React.FC<{
           {/* Sentiment Analysis Option (hide for YouTube) */}
           {!hideSentiment && (
             <div className="space-y-4">
-              <h3 className={`text-lg font-semibold ${isDark ? 'text-white' : 'text-gray-900'}`}> 
+              <h3 className={`text-lg font-semibold ${isDark ? 'text-white' : 'text-gray-900'}`}>
                 Content Analysis
               </h3>
               <div className="space-y-3">
@@ -336,10 +342,10 @@ const VideoProcessingOptions: React.FC<{
                     className="w-4 h-4 text-purple-600"
                   />
                   <div>
-                    <span className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}> 
+                    <span className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}>
                       Proceed without Sentiment Analysis
                     </span>
-                    <p className={`text-sm ${isDark ? 'text-gray-400' : 'text-gray-600'}`}> 
+                    <p className={`text-sm ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
                       Find the best moments based on faces, motion, and overall quality
                     </p>
                   </div>
@@ -353,10 +359,10 @@ const VideoProcessingOptions: React.FC<{
                     className="w-4 h-4 text-purple-600"
                   />
                   <div>
-                    <span className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}> 
+                    <span className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}>
                       Process with Sentiment Analysis
                     </span>
-                    <p className={`text-sm ${isDark ? 'text-gray-400' : 'text-gray-600'}`}> 
+                    <p className={`text-sm ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
                       Find moments that match specific emotions and feelings
                     </p>
                   </div>
@@ -364,10 +370,9 @@ const VideoProcessingOptions: React.FC<{
               </div>
               {/* Sentiment Selection */}
               {useSentiment && (
-                <div className={`mt-4 p-4 rounded-lg border-2 border-dashed ${
-                  isDark ? 'border-gray-600 bg-gray-700/50' : 'border-gray-300 bg-gray-50/50'
-                }`}>
-                  <p className={`text-sm font-medium mb-3 ${isDark ? 'text-gray-300' : 'text-gray-700'}`}> 
+                <div className={`mt-4 p-4 rounded-lg border-2 border-dashed ${isDark ? 'border-gray-600 bg-gray-700/50' : 'border-gray-300 bg-gray-50/50'
+                  }`}>
+                  <p className={`text-sm font-medium mb-3 ${isDark ? 'text-gray-300' : 'text-gray-700'}`}>
                     Select the type of moments you want to find:
                   </p>
                   <div className="grid grid-cols-1 gap-3">
@@ -382,7 +387,7 @@ const VideoProcessingOptions: React.FC<{
                           className="w-4 h-4 text-purple-600"
                         />
                         <option.icon className={`w-5 h-5 ${option.color}`} />
-                        <span className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}> 
+                        <span className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}>
                           {option.label}
                         </span>
                       </label>
@@ -464,9 +469,8 @@ const VideoProcessingOptions: React.FC<{
                 <select
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
-                  className={`w-full px-3 py-2.5 rounded-lg border text-sm ${
-                    isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
-                  }`}
+                  className={`w-full px-3 py-2.5 rounded-lg border text-sm ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
+                    }`}
                 >
                   {categoryOptions.map((c) => (
                     <option key={c.value} value={c.value}>
@@ -482,9 +486,8 @@ const VideoProcessingOptions: React.FC<{
                 <select
                   value={platform}
                   onChange={(e) => setPlatform(e.target.value)}
-                  className={`w-full px-3 py-2.5 rounded-lg border text-sm ${
-                    isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
-                  }`}
+                  className={`w-full px-3 py-2.5 rounded-lg border text-sm ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
+                    }`}
                 >
                   {platformOptions.map((p) => (
                     <option key={p.value} value={p.value}>
@@ -503,11 +506,10 @@ const VideoProcessingOptions: React.FC<{
                 value={topicHint}
                 onChange={(e) => setTopicHint(e.target.value)}
                 placeholder="e.g. Python loops, hip hop choreography, standup clip"
-                className={`w-full px-3 py-2.5 rounded-lg border text-sm ${
-                  isDark
+                className={`w-full px-3 py-2.5 rounded-lg border text-sm ${isDark
                     ? 'bg-gray-700 border-gray-600 text-white placeholder-gray-400'
                     : 'bg-white border-gray-300 text-gray-900'
-                }`}
+                  }`}
               />
             </div>
 
@@ -526,19 +528,17 @@ const VideoProcessingOptions: React.FC<{
                 value={videoContext}
                 onChange={(e) => setVideoContext(e.target.value)}
                 placeholder="Explain what happens in this Short/Reel (e.g., 'Step-by-step tutorial showing how I cut 2 hours of coding into 5 minutes using Python list comprehensions, plus a surprise benchmark at the end'). Essential for dance, songs, or B-roll clips!"
-                className={`w-full px-3 py-2.5 rounded-lg border text-sm resize-y ${
-                  isDark
+                className={`w-full px-3 py-2.5 rounded-lg border text-sm resize-y ${isDark
                     ? 'bg-gray-700 border-gray-600 text-white placeholder-gray-400'
                     : 'bg-white border-gray-300 text-gray-900'
-                }`}
+                  }`}
               />
             </div>
           </div>
 
           {/* Gemini + Apify Viral Metadata Studio (Pre-Processing) */}
-          <div className={`space-y-4 p-4 rounded-xl border ${
-            isDark ? 'bg-gray-900/50 border-purple-500/30' : 'bg-purple-50/50 border-purple-200'
-          }`}>
+          <div className={`space-y-4 p-4 rounded-xl border ${isDark ? 'bg-gray-900/50 border-purple-500/30' : 'bg-purple-50/50 border-purple-200'
+            }`}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-purple-500" />
@@ -561,9 +561,8 @@ const VideoProcessingOptions: React.FC<{
                 <select
                   value={aiModel}
                   onChange={(e) => setAiModel(e.target.value)}
-                  className={`w-full px-3 py-2.5 rounded-lg border text-xs sm:text-sm ${
-                    isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
-                  }`}
+                  className={`w-full px-3 py-2.5 rounded-lg border text-xs sm:text-sm ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
+                    }`}
                 >
                   {aiModels.map((m) => (
                     <option key={m.id} value={m.id}>
@@ -587,9 +586,8 @@ const VideoProcessingOptions: React.FC<{
                 <select
                   value={tone}
                   onChange={(e) => setTone(e.target.value)}
-                  className={`w-full px-3 py-2.5 rounded-lg border text-xs sm:text-sm ${
-                    isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
-                  }`}
+                  className={`w-full px-3 py-2.5 rounded-lg border text-xs sm:text-sm ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
+                    }`}
                 >
                   {TONE_OPTIONS.map((t) => (
                     <option key={t.value} value={t.value}>
@@ -601,9 +599,8 @@ const VideoProcessingOptions: React.FC<{
             </div>
 
             {/* Apify Use Case 1: Live Viral Hook & Hashtag Intelligence */}
-            <div className={`p-3.5 rounded-lg border space-y-2.5 ${
-              isDark ? 'bg-gray-800/80 border-gray-700' : 'bg-white border-gray-200'
-            }`}>
+            <div className={`p-3.5 rounded-lg border space-y-2.5 ${isDark ? 'bg-gray-800/80 border-gray-700' : 'bg-white border-gray-200'
+              }`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="flex items-center gap-2.5 cursor-pointer">
                   <input
@@ -626,11 +623,10 @@ const VideoProcessingOptions: React.FC<{
                   type="button"
                   onClick={() => handleFetchLivePreview(true)}
                   disabled={isLoadingTrends}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
-                    isDark
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors ${isDark
                       ? 'bg-gray-700 hover:bg-gray-600 border-gray-600 text-purple-300'
                       : 'bg-purple-50 hover:bg-purple-100 border-purple-200 text-purple-700'
-                  } disabled:opacity-50`}
+                    } disabled:opacity-50`}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isLoadingTrends ? 'animate-spin' : ''}`} />
                   <span>{isLoadingTrends ? 'Scraping Live...' : 'Fetch Live Trends'}</span>
@@ -679,9 +675,8 @@ const VideoProcessingOptions: React.FC<{
             </div>
 
             {/* Apify Use Case 2: Creator / Reference Style Matching */}
-            <div className={`p-3.5 rounded-lg border space-y-2 ${
-              isDark ? 'bg-gray-800/80 border-gray-700' : 'bg-white border-gray-200'
-            }`}>
+            <div className={`p-3.5 rounded-lg border space-y-2 ${isDark ? 'bg-gray-800/80 border-gray-700' : 'bg-white border-gray-200'
+              }`}>
               <div className="flex items-center justify-between gap-2">
                 <label className={`text-sm font-medium flex items-center gap-1.5 ${isDark ? 'text-white' : 'text-gray-900'}`}>
                   <Link className="w-4 h-4 text-sky-400" />
@@ -703,16 +698,14 @@ const VideoProcessingOptions: React.FC<{
                 value={referenceUrl}
                 onChange={(e) => setReferenceUrl(e.target.value)}
                 placeholder="Paste a public YouTube Short, Instagram Reel, or TikTok URL to mirror its hook/CTA style..."
-                className={`w-full px-3 py-2 rounded-lg border text-sm ${
-                  isDark
+                className={`w-full px-3 py-2 rounded-lg border text-sm ${isDark
                     ? 'bg-gray-700 border-gray-600 text-white placeholder-gray-400'
                     : 'bg-white border-gray-300 text-gray-900'
-                }`}
+                  }`}
               />
               {previewRefStyle && (
-                <div className={`text-xs p-2.5 rounded border ${
-                  isDark ? 'bg-sky-900/20 border-sky-500/30 text-sky-200' : 'bg-sky-50 border-sky-200 text-sky-900'
-                }`}>
+                <div className={`text-xs p-2.5 rounded border ${isDark ? 'bg-sky-900/20 border-sky-500/30 text-sky-200' : 'bg-sky-50 border-sky-200 text-sky-900'
+                  }`}>
                   <div className="font-semibold truncate">
                     Matched Reference: {previewRefStyle.title || previewRefStyle.url}
                   </div>
@@ -730,15 +723,14 @@ const VideoProcessingOptions: React.FC<{
             <h3 className={`text-lg font-semibold ${isDark ? 'text-white' : 'text-gray-900'}`}>
               Captions
             </h3>
-            <div className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${
-              addCaptions
+            <div className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${addCaptions
                 ? isDark
                   ? 'border-purple-500 bg-purple-900/25'
                   : 'border-purple-500 bg-purple-50'
                 : isDark
-                ? 'border-gray-700 bg-gray-700/40'
-                : 'border-gray-200 bg-gray-50'
-            }`}>
+                  ? 'border-gray-700 bg-gray-700/40'
+                  : 'border-gray-200 bg-gray-50'
+              }`}>
               <div className="flex items-start space-x-3">
                 <Captions className={`w-5 h-5 mt-0.5 ${addCaptions ? 'text-purple-500' : isDark ? 'text-gray-400' : 'text-gray-500'}`} />
                 <div>
@@ -754,13 +746,12 @@ const VideoProcessingOptions: React.FC<{
                 type="button"
                 onClick={() => setAddCaptions((prev) => !prev)}
                 aria-pressed={addCaptions}
-                className={`px-4 py-2 rounded-lg font-semibold text-sm transition-all flex items-center space-x-2 shrink-0 ${
-                  addCaptions
+                className={`px-4 py-2 rounded-lg font-semibold text-sm transition-all flex items-center space-x-2 shrink-0 ${addCaptions
                     ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow'
                     : isDark
-                    ? 'bg-gray-600 hover:bg-gray-500 text-gray-100'
-                    : 'bg-gray-200 hover:bg-gray-300 text-gray-800'
-                }`}
+                      ? 'bg-gray-600 hover:bg-gray-500 text-gray-100'
+                      : 'bg-gray-200 hover:bg-gray-300 text-gray-800'
+                  }`}
               >
                 {addCaptions && <Check className="w-4 h-4" />}
                 <span>{addCaptions ? 'Captions On' : 'Add Captions'}</span>
@@ -768,15 +759,14 @@ const VideoProcessingOptions: React.FC<{
             </div>
 
             {aspectRatio === '9:16' && (
-              <div className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${
-                splitScreen
+              <div className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${splitScreen
                   ? isDark
                     ? 'border-purple-500 bg-purple-900/25'
                     : 'border-purple-500 bg-purple-50'
                   : isDark
-                  ? 'border-gray-700 bg-gray-700/40'
-                  : 'border-gray-200 bg-gray-50'
-              }`}>
+                    ? 'border-gray-700 bg-gray-700/40'
+                    : 'border-gray-200 bg-gray-50'
+                }`}>
                 <div>
                   <div className={`font-medium ${isDark ? 'text-white' : 'text-gray-900'}`}>
                     Two-Face Split-Screen Crop (Podcast / Interview)
@@ -788,13 +778,12 @@ const VideoProcessingOptions: React.FC<{
                 <button
                   type="button"
                   onClick={() => setSplitScreen((s) => !s)}
-                  className={`px-4 py-2 rounded-lg font-semibold text-sm shrink-0 ${
-                    splitScreen
+                  className={`px-4 py-2 rounded-lg font-semibold text-sm shrink-0 ${splitScreen
                       ? 'bg-[#FF5C35] text-white shadow'
                       : isDark
-                      ? 'bg-gray-600 text-gray-100'
-                      : 'bg-gray-200 text-gray-800'
-                  }`}
+                        ? 'bg-gray-600 text-gray-100'
+                        : 'bg-gray-200 text-gray-800'
+                    }`}
                 >
                   {splitScreen ? 'Split On' : 'Off'}
                 </button>
@@ -807,11 +796,10 @@ const VideoProcessingOptions: React.FC<{
         <div className="flex items-center justify-between p-6 border-t border-gray-200 dark:border-gray-700">
           <button
             onClick={onCancel}
-            className={`px-4 py-2 rounded-lg font-medium ${
-              isDark 
-                ? 'text-gray-400 hover:text-gray-300 hover:bg-gray-700' 
+            className={`px-4 py-2 rounded-lg font-medium ${isDark
+                ? 'text-gray-400 hover:text-gray-300 hover:bg-gray-700'
                 : 'text-gray-600 hover:text-gray-700 hover:bg-gray-100'
-            }`}
+              }`}
           >
             Cancel
           </button>
@@ -842,195 +830,221 @@ const VideoProcessingOptions: React.FC<{
 const Navigation: React.FC<{
   userEmail?: string | null;
   profile: AccountProfile | null;
-  activeView: 'create' | 'library' | 'tools';
-  setActiveView: (v: 'create' | 'library' | 'tools') => void;
+  activeView: 'create' | 'library' | 'tools' | 'how-it-works' | 'support';
+  setActiveView: (v: 'create' | 'library' | 'tools' | 'how-it-works' | 'support') => void;
   libraryCount: number;
+  privateAuthorized: boolean;
   onOpenAccount: () => void;
   onLogout: () => void;
-}> = ({ userEmail, profile, activeView, setActiveView, libraryCount, onOpenAccount, onLogout }) => {
-  const { isDark, toggleTheme } = React.useContext(ThemeContext);
-  const [isMenuOpen, setIsMenuOpen] = useState(false);
+}> = ({
+  userEmail,
+  profile,
+  activeView,
+  setActiveView,
+  libraryCount,
+  privateAuthorized,
+  onOpenAccount,
+  onLogout,
+}) => {
+    const { isDark, toggleTheme } = React.useContext(ThemeContext);
+    const [isMenuOpen, setIsMenuOpen] = useState(false);
 
-  return (
-    <nav className={`fixed top-0 w-full z-50 transition-all duration-300 ${
-      isDark ? 'bg-gray-900/95 border-gray-800' : 'bg-white/95 border-gray-200'
-    } backdrop-blur-md border-b`}>
-      <div className="w-full px-4 sm:px-6 lg:px-8">
-        <div className="flex justify-between items-center h-16">
-          <div className="flex items-center">
-            <div className="flex items-center space-x-2.5 cursor-pointer" onClick={() => setActiveView('create')}>
-              <img
-                src={shortloomLogo}
-                alt="ShortLoom Logo"
-                className="w-11 h-11 object-contain shrink-0"
-              />
-              <span className="text-xl font-bold bg-gradient-to-r from-cyan-400 via-blue-500 to-purple-500 bg-clip-text text-transparent drop-shadow-lg"
-                style={{ fontFamily: 'Saira Stencil One, Audiowide, sans-serif' }}>
-                ShortLoom
-              </span>
-            </div>
-          </div>
-
-          {/* Desktop Menu */}
-          <div className="hidden md:flex items-center space-x-5">
-            <button
-              onClick={() => setActiveView('create')}
-              className={`text-sm font-medium transition-colors ${
-                activeView === 'create'
-                  ? 'text-purple-500'
-                  : isDark
-                  ? 'text-gray-300 hover:text-purple-400'
-                  : 'text-gray-600 hover:text-purple-600'
-              }`}
-            >
-              Create Shorts
-            </button>
-            <button
-              onClick={() => setActiveView('library')}
-              className={`flex items-center space-x-1.5 text-sm font-medium transition-colors ${
-                activeView === 'library'
-                  ? 'text-purple-500'
-                  : isDark
-                  ? 'text-gray-300 hover:text-purple-400'
-                  : 'text-gray-600 hover:text-purple-600'
-              }`}
-            >
-              <FolderOpen className="w-4 h-4" />
-              <span>My Library</span>
-              <span className="px-1.5 py-0.5 text-xs rounded-full bg-purple-500/15 text-purple-500">
-                {libraryCount}
-              </span>
-            </button>
-            <a href="#how-it-works" onClick={() => setActiveView('create')} className={`text-sm hover:text-purple-500 transition-colors ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>
-              How It Works
-            </a>
-            <button
-              type="button"
-              onClick={() => setActiveView(activeView === 'tools' ? 'create' : 'tools')}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm font-medium border transition-colors ${
-                activeView === 'tools'
-                  ? 'bg-purple-600 text-white border-purple-500 shadow'
-                  : isDark
-                  ? 'bg-gray-800 border-gray-700 text-gray-200 hover:border-purple-400'
-                  : 'bg-gray-50 border-gray-200 text-gray-700 hover:border-purple-400'
-              }`}
-            >
-              <Wrench className="w-3.5 h-3.5" />
-              <span>Tools session</span>
-              <span
-                className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
-                  activeView === 'tools'
-                    ? 'bg-white/30 justify-end'
-                    : isDark
-                    ? 'bg-gray-700 justify-start'
-                    : 'bg-gray-300 justify-start'
-                }`}
-              >
-                <span className="w-3 h-3 rounded-full bg-white shadow" />
-              </span>
-            </button>
-            <button
-              onClick={toggleTheme}
-              aria-label="Toggle theme"
-              className={`p-2 rounded-lg transition-colors ${
-                isDark ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-100 text-gray-600'
-              }`}
-            >
-              {isDark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-            </button>
-            <button
-              onClick={onOpenAccount}
-              className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                isDark
-                  ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-200'
-                  : 'bg-gray-50 border-gray-200 hover:bg-gray-100 text-gray-700'
-              }`}
-              title={userEmail || 'Account'}
-            >
-              <User className="w-3.5 h-3.5 text-purple-500" />
-              <span className="truncate max-w-[120px]">{userEmail || 'Account'}</span>
-              {profile && (
-                <span className="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-500 uppercase text-[10px]">
-                  {profile.plan}
+    return (
+      <nav className={`fixed top-0 w-full z-50 transition-all duration-300 ${isDark ? 'bg-gray-900/95 border-gray-800' : 'bg-white/95 border-gray-200'
+        } backdrop-blur-md border-b`}>
+        <div className="w-full px-4 sm:px-6 lg:px-8">
+          <div className="flex justify-between items-center h-16">
+            <div className="flex items-center">
+              <div className="flex items-center space-x-2.5 cursor-pointer" onClick={() => setActiveView('tools')}>
+                <img
+                  src={editorsHallLogo}
+                  alt="EditorsHall Logo"
+                  className="h-9 w-auto object-contain rounded-lg shrink-0"
+                />
+                <span
+                  className="text-xl font-bold bg-gradient-to-r from-cyan-400 via-blue-500 to-purple-500 bg-clip-text text-transparent drop-shadow-lg"
+                  style={{ fontFamily: 'Plus Jakarta Sans, Inter, sans-serif' }}
+                >
+                  EditorsHall
                 </span>
+              </div>
+            </div>
+
+            {/* Desktop Menu */}
+            <div className="hidden md:flex items-center space-x-5">
+              {privateAuthorized && activeView === 'create' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView('tools')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 hover:bg-emerald-500/25 transition"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Private Tools</span>
+                </button>
               )}
-            </button>
-            <button
-              onClick={onLogout}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-                isDark ? 'bg-gray-800 hover:bg-gray-700 text-gray-200' : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-              }`}
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Logout</span>
-            </button>
-          </div>
-
-          {/* Mobile Menu Button */}
-          <div className="md:hidden flex items-center space-x-2">
-            <button
-              onClick={toggleTheme}
-              aria-label="Toggle theme"
-              className={`p-2 rounded-lg transition-colors ${
-                isDark ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-100 text-gray-600'
-              }`}
-            >
-              {isDark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-            </button>
-            <button
-              onClick={() => setIsMenuOpen(!isMenuOpen)}
-              aria-label="Toggle menu"
-              className={`p-2 rounded-lg transition-colors ${
-                isDark ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-100 text-gray-600'
-              }`}
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Mobile Menu */}
-        {isMenuOpen && (
-          <div className={`md:hidden border-t ${isDark ? 'border-gray-800 bg-gray-900' : 'border-gray-200 bg-white'}`}>
-            <div className="px-2 pt-2 pb-3 space-y-1">
               <button
-                onClick={() => { setActiveView('create'); setIsMenuOpen(false); }}
-                className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                onClick={() => setActiveView('tools')}
+                className={`text-sm font-medium transition-colors ${activeView === 'tools'
+                    ? 'text-purple-500'
+                    : isDark
+                      ? 'text-gray-300 hover:text-purple-400'
+                      : 'text-gray-600 hover:text-purple-600'
+                  }`}
               >
-                Create Shorts
+                Creator Tools
               </button>
               <button
-                onClick={() => { setActiveView('library'); setIsMenuOpen(false); }}
-                className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                onClick={() => setActiveView('library')}
+                className={`flex items-center space-x-1.5 text-sm font-medium transition-colors ${activeView === 'library'
+                    ? 'text-purple-500'
+                    : isDark
+                      ? 'text-gray-300 hover:text-purple-400'
+                      : 'text-gray-600 hover:text-purple-600'
+                  }`}
               >
-                My Library ({libraryCount})
+                <FolderOpen className="w-4 h-4" />
+                <span>My Library</span>
+                <span className="px-1.5 py-0.5 text-xs rounded-full bg-purple-500/15 text-purple-500">
+                  {libraryCount}
+                </span>
               </button>
               <button
-                onClick={() => { setActiveView('tools'); setIsMenuOpen(false); }}
-                className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                type="button"
+                onClick={() => setActiveView('how-it-works')}
+                className={`text-sm font-medium transition-colors ${activeView === 'how-it-works'
+                    ? 'text-purple-500'
+                    : isDark
+                      ? 'text-gray-300 hover:text-purple-400'
+                      : 'text-gray-600 hover:text-purple-600'
+                  }`}
               >
-                Tools session
+                How It Works
               </button>
               <button
-                onClick={() => { onOpenAccount(); setIsMenuOpen(false); }}
-                className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                type="button"
+                onClick={() => setActiveView('support')}
+                className={`inline-flex items-center gap-1.5 text-sm font-medium transition-colors ${activeView === 'support'
+                    ? 'text-purple-400'
+                    : isDark
+                      ? 'text-gray-300 hover:text-purple-400'
+                      : 'text-gray-600 hover:text-purple-600'
+                  }`}
               >
-                Account &amp; Plan
+                <Headphones className="w-3.5 h-3.5" />
+                <span>Support</span>
+              </button>
+              <button
+                onClick={toggleTheme}
+                aria-label="Toggle theme"
+                className={`p-2 rounded-lg transition-colors ${isDark ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-100 text-gray-600'
+                  }`}
+              >
+                {isDark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+              </button>
+              <button
+                onClick={onOpenAccount}
+                className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${isDark
+                    ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-200'
+                    : 'bg-gray-50 border-gray-200 hover:bg-gray-100 text-gray-700'
+                  }`}
+                title={userEmail || 'Account'}
+              >
+                <User className="w-3.5 h-3.5 text-purple-500" />
+                <span className="truncate max-w-[120px]">{userEmail || 'Account'}</span>
+                {profile && (
+                  <span className="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-500 uppercase text-[10px]">
+                    {profile.plan}
+                  </span>
+                )}
               </button>
               <button
                 onClick={onLogout}
-                className={`w-full text-left flex items-center space-x-2 px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${isDark ? 'bg-gray-800 hover:bg-gray-700 text-gray-200' : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+                  }`}
               >
                 <LogOut className="w-4 h-4" />
                 <span>Logout</span>
               </button>
             </div>
+
+            {/* Mobile Menu Button */}
+            <div className="md:hidden flex items-center space-x-2">
+              <button
+                onClick={toggleTheme}
+                aria-label="Toggle theme"
+                className={`p-2 rounded-lg transition-colors ${isDark ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-100 text-gray-600'
+                  }`}
+              >
+                {isDark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+              </button>
+              <button
+                onClick={() => setIsMenuOpen(!isMenuOpen)}
+                aria-label="Toggle menu"
+                className={`p-2 rounded-lg transition-colors ${isDark ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-100 text-gray-600'
+                  }`}
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+            </div>
           </div>
-        )}
-      </div>
-    </nav>
-  );
-};
+
+          {/* Mobile Menu */}
+          {isMenuOpen && (
+            <div className={`md:hidden border-t ${isDark ? 'border-gray-800 bg-gray-900' : 'border-gray-200 bg-white'}`}>
+              <div className="px-2 pt-2 pb-3 space-y-1">
+                <button
+                  onClick={() => { setActiveView('tools'); setIsMenuOpen(false); }}
+                  className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                >
+                  Creator Tools
+                </button>
+                <button
+                  onClick={() => { setActiveView('library'); setIsMenuOpen(false); }}
+                  className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                >
+                  My Library ({libraryCount})
+                </button>
+                <button
+                  onClick={() => { setActiveView('how-it-works'); setIsMenuOpen(false); }}
+                  className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                >
+                  How It Works
+                </button>
+                <button
+                  onClick={() => { setActiveView('support'); setIsMenuOpen(false); }}
+                  className={`w-full text-left flex items-center space-x-2 px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                >
+                  <Headphones className="w-4 h-4 text-purple-400" />
+                  <span>Support</span>
+                </button>
+                {privateAuthorized && activeView === 'create' && (
+                  <button
+                    onClick={() => { setActiveView('tools'); setIsMenuOpen(false); }}
+                    className="w-full text-left block px-3 py-2 rounded-md text-emerald-400 hover:bg-emerald-500/10"
+                  >
+                    Back to Private Tools
+                  </button>
+                )}
+                <button
+                  onClick={() => { onOpenAccount(); setIsMenuOpen(false); }}
+                  className={`w-full text-left block px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                >
+                  Account &amp; Plan
+                </button>
+                <button
+                  onClick={onLogout}
+                  className={`w-full text-left flex items-center space-x-2 px-3 py-2 rounded-md hover:bg-purple-500/10 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Logout</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </nav>
+    );
+  };
 
 // Hero Section (unchanged from your original)
 const Hero: React.FC<{ onScrollToUpload: () => void }> = ({ onScrollToUpload }) => {
@@ -1057,30 +1071,6 @@ const Hero: React.FC<{ onScrollToUpload: () => void }> = ({ onScrollToUpload }) 
               <Upload className="w-5 h-5" />
               <span>Start Creating Shorts</span>
             </button>
-            <button className={`px-8 py-4 rounded-xl font-semibold text-lg border-2 transition-all duration-300 flex items-center space-x-2 ${
-              isDark 
-                ? 'border-gray-600 text-gray-300 hover:border-purple-500 hover:text-purple-400' 
-                : 'border-gray-300 text-gray-700 hover:border-purple-500 hover:text-purple-600'
-            }`}>
-              <Play className="w-5 h-5" />
-              <span>Watch Demo</span>
-            </button>
-          </div>
-        </div>
-        
-        {/* Stats */}
-        <div className="mt-16 grid grid-cols-1 md:grid-cols-3 gap-8">
-          <div className="text-center">
-            <div className={`text-3xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>10M+</div>
-            <div className={`${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Videos Processed</div>
-          </div>
-          <div className="text-center">
-            <div className={`text-3xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>50K+</div>
-            <div className={`${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Happy Creators</div>
-          </div>
-          <div className="text-center">
-            <div className={`text-3xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>99.9%</div>
-            <div className={`${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Uptime</div>
           </div>
         </div>
       </div>
@@ -1120,7 +1110,7 @@ const UploadForm: React.FC<{
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    
+
     const files = e.dataTransfer.files;
     if (files && files[0]) {
       onUpload(files[0]);
@@ -1135,7 +1125,7 @@ const UploadForm: React.FC<{
   }, [onUpload]);
 
   return (
-    <section id="demo" className={`py-16 px-4 ${isDark ? 'bg-gray-800' : 'bg-gray-50'}`}>
+    <section id="upload-section" className={`py-16 px-4 ${isDark ? 'bg-gray-800' : 'bg-gray-50'}`}>
       <div className="max-w-4xl mx-auto">
         <div className="text-center mb-12">
           <h2 className={`text-4xl font-bold mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
@@ -1147,15 +1137,14 @@ const UploadForm: React.FC<{
         </div>
 
         <div
-          className={`relative border-2 border-dashed rounded-2xl p-6 sm:p-12 text-center transition-all duration-300 ${
-            dragActive
+          className={`relative border-2 border-dashed rounded-2xl p-6 sm:p-12 text-center transition-all duration-300 ${dragActive
               ? 'border-purple-500 bg-purple-500/10'
               : error
-              ? 'border-red-500'
-              : isDark
-              ? 'border-gray-600 hover:border-purple-500'
-              : 'border-gray-300 hover:border-purple-500'
-          }`}
+                ? 'border-red-500'
+                : isDark
+                  ? 'border-gray-600 hover:border-purple-500'
+                  : 'border-gray-300 hover:border-purple-500'
+            }`}
           onDragEnter={handleDrag}
           onDragLeave={handleDrag}
           onDragOver={handleDrag}
@@ -1172,9 +1161,8 @@ const UploadForm: React.FC<{
 
           {!isProcessing ? (
             <>
-              <div className={`w-16 h-16 mx-auto mb-6 rounded-full flex items-center justify-center ${
-                isDark ? 'bg-gray-700' : 'bg-gray-100'
-              }`}>
+              <div className={`w-16 h-16 mx-auto mb-6 rounded-full flex items-center justify-center ${isDark ? 'bg-gray-700' : 'bg-gray-100'
+                }`}>
                 <Upload className={`w-8 h-8 ${isDark ? 'text-gray-400' : 'text-gray-500'}`} />
               </div>
               <h3 className={`text-xl font-semibold mb-2 ${isDark ? 'text-white' : 'text-gray-900'}`}>
@@ -1192,9 +1180,8 @@ const UploadForm: React.FC<{
             </>
           ) : (
             <div className="space-y-4">
-              <div className={`w-16 h-16 mx-auto rounded-full flex items-center justify-center ${
-                isDark ? 'bg-purple-900' : 'bg-purple-100'
-              }`}>
+              <div className={`w-16 h-16 mx-auto rounded-full flex items-center justify-center ${isDark ? 'bg-purple-900' : 'bg-purple-100'
+                }`}>
                 <Zap className="w-8 h-8 text-purple-500 animate-pulse" />
               </div>
               <h3 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-gray-900'}`}>
@@ -1236,11 +1223,10 @@ const UploadForm: React.FC<{
               value={youtubeUrl}
               onChange={(e) => setYoutubeUrl(e.target.value)}
               placeholder="Enter YouTube video URL"
-              className={`flex-1 px-4 py-3 rounded-lg border transition-colors mb-2 sm:mb-0 ${
-                isDark 
-                  ? 'bg-gray-800 border-gray-600 text-white placeholder-gray-400' 
+              className={`flex-1 px-4 py-3 rounded-lg border transition-colors mb-2 sm:mb-0 ${isDark
+                  ? 'bg-gray-800 border-gray-600 text-white placeholder-gray-400'
                   : 'bg-white border-gray-300 text-gray-900'
-              }`}
+                }`}
             />
             <button
               onClick={handleYoutubeImport}
@@ -1331,13 +1317,12 @@ const ClipCard: React.FC<{ clip: VideoClip }> = ({ clip }) => {
 
   return (
     <div
-      className={`rounded-xl overflow-hidden transition-all duration-300 hover:scale-105 ${
-        isDark ? 'bg-gray-800 border border-gray-700' : 'bg-white border border-gray-200'
-      } shadow-lg hover:shadow-xl`}
+      className={`rounded-xl overflow-hidden transition-all duration-300 hover:scale-105 ${isDark ? 'bg-gray-800 border border-gray-700' : 'bg-white border border-gray-200'
+        } shadow-lg hover:shadow-xl`}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
-      <div 
+      <div
         className="relative bg-black"
         style={{
           aspectRatio: clip.aspect_ratio || '9 / 16',
@@ -1375,7 +1360,7 @@ const ClipCard: React.FC<{ clip: VideoClip }> = ({ clip }) => {
         </video>
         {/* Watermark visual overlay */}
         <div className="absolute bottom-2 right-2 bg-white/70 px-2 py-1 rounded text-xs font-bold text-purple-600 pointer-events-none select-none">
-          ShortLoom
+          EditorsHall
         </div>
         <div className="absolute top-3 right-3 bg-black/60 backdrop-blur-sm px-2 py-1 rounded text-white text-sm">
           {formatTime(clip.duration)}
@@ -1394,7 +1379,7 @@ const ClipCard: React.FC<{ clip: VideoClip }> = ({ clip }) => {
           )}
         </div>
       </div>
-      
+
       <div className="p-3 sm:p-4">
         <div className="flex items-center justify-between mb-2 sm:mb-3">
           <h4 className={`font-semibold truncate text-sm sm:text-base ${isDark ? 'text-white' : 'text-gray-900'}`}>
@@ -1404,7 +1389,7 @@ const ClipCard: React.FC<{ clip: VideoClip }> = ({ clip }) => {
             {clip.score?.toFixed(1) || '0.0'}%
           </div>
         </div>
-        
+
         <div className={`text-xs sm:text-sm mb-3 sm:mb-4 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
           <div className="flex items-center space-x-2 sm:space-x-4">
             <span>Start: {formatTime(clip.start_time)}</span>
@@ -1415,7 +1400,7 @@ const ClipCard: React.FC<{ clip: VideoClip }> = ({ clip }) => {
             {clip.aspect_ratio} • {clip.quality} {clip.emotion_filter && clip.emotion_filter !== 'all' && `• ${clip.emotion_filter}`}
           </div>
         </div>
-        
+
         <button
           onClick={() => {
             const link = document.createElement('a');
@@ -1470,7 +1455,7 @@ const GeneratedShorts: React.FC<{ clips: VideoClip[] }> = ({ clips }) => {
             AI found {clips.length} amazing moments in your video
           </p>
         </div>
-        
+
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-8">
           {clips.map((clip, index) => (
             <ClipCard key={index} clip={clip} />
@@ -1481,7 +1466,6 @@ const GeneratedShorts: React.FC<{ clips: VideoClip[] }> = ({ clips }) => {
   );
 };
 
-// How It Works Section (unchanged from your original)
 const HowItWorks: React.FC = () => {
   const { isDark } = React.useContext(ThemeContext);
 
@@ -1489,22 +1473,22 @@ const HowItWorks: React.FC = () => {
     {
       icon: Upload,
       title: "Upload Your Video",
-      description: "Simply drag and drop your long-form video content into our platform."
+      description: "Drag and drop MP4, MOV, or WebM clips up to 90 seconds with automatic audio & ratio checks."
+    },
+    {
+      icon: Captions,
+      title: "Speech Recognition & Romanization",
+      description: "Transcribe spoken Telugu, Hindi, Tamil, Kannada, Malayalam & English into synchronized Romanized captions."
     },
     {
       icon: Settings,
-      title: "Choose Your Options",
-      description: "Select sentiment analysis, aspect ratio, and quality settings."
-    },
-    {
-      icon: Zap,
-      title: "AI Processing",
-      description: "Our advanced AI analyzes your video to identify the most engaging moments."
+      title: "Customize on Interactive Canvas",
+      description: "Pick from 30 creator presets, drag or resize captions directly on video, and fine-tune word highlights."
     },
     {
       icon: Download,
-      title: "Download Shorts",
-      description: "Get your optimized short clips ready for social media platforms."
+      title: "Export Burned MP4 & Subtitles",
+      description: "Download WYSIWYG captioned MP4 preserving original audio alongside SRT, VTT & Romanized TXT."
     }
   ];
 
@@ -1523,9 +1507,8 @@ const HowItWorks: React.FC = () => {
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-6 sm:gap-8">
           {steps.map((step, index) => (
             <div key={index} className="text-center">
-              <div className={`w-16 h-16 sm:w-20 sm:h-20 mx-auto mb-4 sm:mb-6 rounded-full flex items-center justify-center ${
-                isDark ? 'bg-gray-700' : 'bg-white'
-              } shadow-lg`}>
+              <div className={`w-16 h-16 sm:w-20 sm:h-20 mx-auto mb-4 sm:mb-6 rounded-full flex items-center justify-center ${isDark ? 'bg-gray-700' : 'bg-white'
+                } shadow-lg`}>
                 <step.icon className="w-8 h-8 sm:w-10 sm:h-10 text-purple-500" />
               </div>
               <h3 className={`text-lg sm:text-xl font-semibold mb-2 sm:mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
@@ -1542,40 +1525,39 @@ const HowItWorks: React.FC = () => {
   );
 };
 
-// Features Section (unchanged from your original)
 const Features: React.FC = () => {
   const { isDark } = React.useContext(ThemeContext);
 
   const features = [
     {
-      icon: Zap,
-      title: "AI-Powered Detection",
-      description: "Advanced algorithms identify the most engaging moments automatically"
-    },
-    {
-      icon: Heart,
-      title: "Sentiment Analysis",
-      description: "Find specific emotional moments like happy, funny, or touching scenes"
-    },
-    {
-      icon: Settings,
-      title: "Multiple Formats",
-      description: "Export in 9:16, 16:9, or 1:1 aspect ratios with quality options"
-    },
-    {
-      icon: Clock,
-      title: "Lightning Fast",
-      description: "Process hours of content in minutes with our optimized AI pipeline"
-    },
-    {
-      icon: Star,
-      title: "High Quality Output",
-      description: "Maintain original video quality while optimizing for social platforms"
+      icon: Captions,
+      title: "Phonetic Romanization",
+      description: "Convert regional speech into natural Romanized captions while keeping original pronunciation and meaning."
     },
     {
       icon: Sparkles,
-      title: "Smart Cropping",
-      description: "Automatically adjusts aspect ratios for different social media platforms"
+      title: "30 Creator Presets",
+      description: "Apply distinct multi-color, outline, and active-word styles built for reels, podcasts, and explainers."
+    },
+    {
+      icon: Settings,
+      title: "Interactive Canvas Positioning",
+      description: "Drag, snap, and resize captions directly on the preview frame with synchronized side controls."
+    },
+    {
+      icon: Clock,
+      title: "Word-Level Sync",
+      description: "Accurate timestamp alignment with visual timeline scrubbing and per-segment regeneration."
+    },
+    {
+      icon: ShieldCheck,
+      title: "Private Media Access",
+      description: "Authenticated ownership enforcement protects every uploaded video, thumbnail, and exported subtitle."
+    },
+    {
+      icon: Download,
+      title: "WYSIWYG MP4 & Subtitle Export",
+      description: "Burn customized styles cleanly into MP4 without losing audio quality, plus SRT, VTT, and TXT exports."
     }
   ];
 
@@ -1593,9 +1575,8 @@ const Features: React.FC = () => {
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
           {features.map((feature, index) => (
-            <div key={index} className={`p-6 rounded-xl transition-all duration-300 hover:scale-105 ${
-              isDark ? 'bg-gray-800 border border-gray-700' : 'bg-gray-50 hover:bg-white hover:shadow-lg'
-            }`}>
+            <div key={index} className={`p-6 rounded-xl transition-all duration-300 hover:scale-105 ${isDark ? 'bg-gray-800 border border-gray-700' : 'bg-gray-50 hover:bg-white hover:shadow-lg'
+              }`}>
               <feature.icon className="w-12 h-12 text-purple-500 mb-4" />
               <h3 className={`text-lg font-semibold mb-2 ${isDark ? 'text-white' : 'text-gray-900'}`}>
                 {feature.title}
@@ -1611,152 +1592,147 @@ const Features: React.FC = () => {
   );
 };
 
-// Pricing, Newsletter, Footer sections (unchanged from your original)
-const Pricing: React.FC = () => {
+// Pricing & Pro Waitlist Launch Showcase
+const Pricing: React.FC<{ onOpenProWaitlist: (source?: string) => void }> = ({ onOpenProWaitlist }) => {
   const { isDark } = React.useContext(ThemeContext);
-
-  const plans = [
-    {
-      name: "Free",
-      price: "$0",
-      period: "/month",
-      features: [
-        "5 videos per month",
-        "Basic AI processing",
-        "720p output quality",
-        "Email support"
-      ],
-      popular: false
-    },
-    {
-      name: "Pro",
-      price: "$29",
-      period: "/month",
-      features: [
-        "Unlimited videos",
-        "Advanced sentiment analysis",
-        "4K output quality",
-        "Priority support",
-        "Multiple aspect ratios",
-        "API access"
-      ],
-      popular: true
-    }
-  ];
 
   return (
     <section id="pricing" className={`py-16 px-4 ${isDark ? 'bg-gray-800' : 'bg-gray-50'}`}>
       <div className="max-w-4xl mx-auto">
-        <div className="text-center mb-16">
+        <div className="text-center mb-12">
           <h2 className={`text-4xl font-bold mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
-            Choose Your Plan
+            Simple, Creator-Friendly Plans
           </h2>
-          <p className={`text-xl ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
-            Start free, upgrade when you need more
+          <p className={`text-lg ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+            Start free today—affordable Pro plans are coming soon with zero payment required now.
           </p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-          {plans.map((plan, index) => (
-            <div
-              key={index}
-              className={`relative p-8 rounded-2xl transition-all duration-300 hover:scale-105 ${
-                plan.popular
-                  ? 'bg-gradient-to-br from-purple-500 to-pink-500 text-white'
-                  : isDark
-                  ? 'bg-gray-900 border border-gray-700'
-                  : 'bg-white border border-gray-200'
-              } shadow-xl`}
-            >
-              {plan.popular && (
-                <div className="absolute -top-4 left-1/2 transform -translate-x-1/2">
-                  <div className="bg-yellow-400 text-black px-4 py-1 rounded-full text-sm font-semibold">
-                    Most Popular
-                  </div>
-                </div>
-              )}
-
+          {/* Free Plan */}
+          <div
+            className={`relative p-8 rounded-2xl transition-all duration-300 ${
+              isDark ? 'bg-gray-900 border border-gray-700' : 'bg-white border border-gray-200'
+            } shadow-xl flex flex-col justify-between`}
+          >
+            <div>
               <div className="text-center mb-8">
-                <h3 className={`text-2xl font-bold mb-2 ${
-                  plan.popular ? 'text-white' : isDark ? 'text-white' : 'text-gray-900'
-                }`}>
-                  {plan.name}
+                <h3 className={`text-2xl font-bold mb-2 ${isDark ? 'text-white' : 'text-gray-900'}`}>
+                  Free Creator
                 </h3>
                 <div className="flex items-center justify-center">
-                  <span className={`text-5xl font-bold ${
-                    plan.popular ? 'text-white' : isDark ? 'text-white' : 'text-gray-900'
-                  }`}>
-                    {plan.price}
-                  </span>
-                  <span className={`ml-2 ${
-                    plan.popular ? 'text-white/80' : isDark ? 'text-gray-400' : 'text-gray-600'
-                  }`}>
-                    {plan.period}
-                  </span>
+                  <span className={`text-5xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>$0</span>
+                  <span className={`ml-2 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>/forever</span>
                 </div>
               </div>
 
               <ul className="space-y-4 mb-8">
-                {plan.features.map((feature, featureIndex) => (
+                {[
+                  'Alternating daily IST schedule (Day 1: 3, Day 2: 1)',
+                  'Up to 90-second video uploads',
+                  'Phonetic Romanization + Original Script captions',
+                  '30 Creator Style Presets & canvas positioning',
+                  'MP4, SRT, VTT & TXT exports',
+                ].map((feature, featureIndex) => (
                   <li key={featureIndex} className="flex items-center space-x-3">
-                    <Check className={`w-5 h-5 ${
-                      plan.popular ? 'text-white' : 'text-green-500'
-                    }`} />
-                    <span className={
-                      plan.popular ? 'text-white' : isDark ? 'text-gray-300' : 'text-gray-700'
-                    }>
-                      {feature}
-                    </span>
+                    <Check className="w-5 h-5 text-green-500 shrink-0" />
+                    <span className={isDark ? 'text-gray-300' : 'text-gray-700'}>{feature}</span>
                   </li>
                 ))}
               </ul>
-
-              <button className={`w-full py-3 px-6 rounded-lg font-semibold transition-all duration-300 ${
-                plan.popular
-                  ? 'bg-white text-purple-600 hover:bg-gray-100'
-                  : isDark
-                  ? 'bg-purple-600 text-white hover:bg-purple-700'
-                  : 'bg-gray-900 text-white hover:bg-gray-800'
-              }`}>
-                Get Started
-              </button>
             </div>
-          ))}
+
+            <button
+              type="button"
+              onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+              className={`w-full py-3 px-6 rounded-lg font-semibold transition-all duration-300 ${
+                isDark ? 'bg-gray-800 text-white hover:bg-gray-700' : 'bg-gray-900 text-white hover:bg-gray-800'
+              }`}
+            >
+              Active Plan — Start Creating
+            </button>
+          </div>
+
+          {/* Pro Plan (Coming Soon — Waitlist Only, No Fake Pricing) */}
+          <div className="relative p-8 rounded-2xl bg-gradient-to-br from-purple-600 to-pink-600 text-white shadow-xl flex flex-col justify-between">
+            <div className="absolute -top-4 left-1/2 transform -translate-x-1/2">
+              <div className="bg-amber-400 text-black px-4 py-1 rounded-full text-sm font-bold">
+                Coming Soon
+              </div>
+            </div>
+
+            <div>
+              <div className="text-center mb-8">
+                <h3 className="text-2xl font-bold mb-2 text-white">Pro Creator</h3>
+                <div className="text-2xl font-extrabold text-white/95">Pricing Announced at Launch</div>
+                <p className="text-xs text-white/80 mt-1">Affordable creator pricing currently in preparation</p>
+              </div>
+
+              <ul className="space-y-4 mb-8">
+                {[
+                  'Longer video durations & larger daily limits',
+                  'Batch caption workflows & priority processing',
+                  '4K export presets & early-bird waitlist perks',
+                  'No payment or card details required to join',
+                ].map((feature, featureIndex) => (
+                  <li key={featureIndex} className="flex items-center space-x-3">
+                    <Check className="w-5 h-5 text-white shrink-0" />
+                    <span className="text-white">{feature}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onOpenProWaitlist('pricing_section')}
+              className="w-full py-3 px-6 rounded-lg font-semibold bg-white text-purple-700 hover:bg-gray-100 transition-all duration-300 shadow"
+            >
+              Upgrade to Pro
+            </button>
+          </div>
         </div>
       </div>
     </section>
   );
 };
 
-const Newsletter: React.FC = () => {
+const Newsletter: React.FC<{ onOpenProWaitlist: (source?: string) => void; onOpenSupport: () => void }> = ({
+  onOpenProWaitlist,
+  onOpenSupport,
+}) => {
   const { isDark } = React.useContext(ThemeContext);
-  const [email, setEmail] = useState('');
 
   return (
     <section className={`py-16 px-4 ${isDark ? 'bg-gray-900' : 'bg-white'}`}>
-      <div className="max-w-4xl mx-auto text-center">
-        <h2 className={`text-4xl font-bold mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
-          Stay Updated
+      <div className="max-w-4xl mx-auto text-center space-y-5">
+        <h2 className={`text-3xl sm:text-4xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>
+          Built With Creators, Improved With Your Feedback
         </h2>
-        <p className={`text-xl mb-8 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
-          Get the latest updates on new features and AI improvements
+        <p className={`text-base sm:text-lg max-w-2xl mx-auto ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+          Need help with caption timing, want to share a feature idea, or want early access when Pro plans launch? Reach out directly or join the waitlist.
         </p>
-        
-        <div className="flex flex-col sm:flex-row gap-4 max-w-md mx-auto">
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="Enter your email"
-            className={`flex-1 px-4 py-3 rounded-lg border transition-colors ${
-              isDark 
-                ? 'bg-gray-800 border-gray-600 text-white placeholder-gray-400' 
-                : 'bg-white border-gray-300 text-gray-900'
+
+        <div className="flex flex-wrap justify-center gap-3 pt-2">
+          <button
+            type="button"
+            onClick={() => onOpenProWaitlist('homepage')}
+            className="bg-gradient-to-r from-purple-500 to-pink-500 text-white px-6 py-3 rounded-xl font-semibold hover:shadow-lg transition-all duration-300 inline-flex items-center space-x-2"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Join Pro Waitlist</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenSupport}
+            className={`px-6 py-3 rounded-xl font-semibold border transition inline-flex items-center space-x-2 ${
+              isDark
+                ? 'bg-gray-800 border-gray-700 text-gray-200 hover:border-purple-500'
+                : 'bg-gray-50 border-gray-300 text-gray-800 hover:border-purple-500'
             }`}
-          />
-          <button className="bg-gradient-to-r from-purple-500 to-pink-500 text-white px-6 py-3 rounded-lg font-semibold hover:shadow-lg transition-all duration-300 flex items-center space-x-2">
-            <span>Subscribe</span>
-            <ArrowRight className="w-4 h-4" />
+          >
+            <Headphones className="w-4 h-4" />
+            <span>Contact Support</span>
           </button>
         </div>
       </div>
@@ -1764,7 +1740,11 @@ const Newsletter: React.FC = () => {
   );
 };
 
-const Footer: React.FC = () => {
+const Footer: React.FC<{
+  onOpenPrivateWorkspace: () => void;
+  onOpenSupport: () => void;
+  privateAuthorized: boolean;
+}> = ({ onOpenPrivateWorkspace, onOpenSupport, privateAuthorized }) => {
   const { isDark } = React.useContext(ThemeContext);
 
   return (
@@ -1772,30 +1752,32 @@ const Footer: React.FC = () => {
       <div className="max-w-7xl mx-auto">
         <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-4 gap-8">
           <div>
-            <div className="flex items-center space-x-2 mb-4">
-              <div className="w-8 h-8 bg-gradient-to-r from-purple-500 to-pink-500 rounded-lg flex items-center justify-center">
-                <Sparkles className="w-5 h-5 text-white" />
-              </div>
+            <div className="flex items-center space-x-2.5 mb-4">
+              <img
+                src={editorsHallLogo}
+                alt="EditorsHall Logo"
+                className="h-8 w-auto object-contain rounded-lg"
+              />
               <span className={`text-xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}>
-                ShortLoom
+                EditorsHall
               </span>
             </div>
             <p className={`${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
-              AI-powered video editing for the modern creator.
+              AI-powered captions and creator tools for modern video storytellers.
             </p>
           </div>
-          
+
           <div>
             <h4 className={`font-semibold mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
               Product
             </h4>
             <ul className="space-y-2">
-              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Features</a></li>
-              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Pricing</a></li>
-              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>API</a></li>
+              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>AI Captions</a></li>
+              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Creator Presets</a></li>
+              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Phonetic Transliteration</a></li>
             </ul>
           </div>
-          
+
           <div>
             <h4 className={`font-semibold mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
               Company
@@ -1806,21 +1788,40 @@ const Footer: React.FC = () => {
               <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Careers</a></li>
             </ul>
           </div>
-          
+
           <div>
-            <h4 className={`font-semibold mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
+              <h4 className={`font-semibold mb-4 ${isDark ? 'text-white' : 'text-gray-900'}`}>
               Support
             </h4>
             <ul className="space-y-2">
-              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Help Center</a></li>
-              <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Contact</a></li>
+              <li>
+                <button type="button" onClick={onOpenSupport} className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+                  Help Center
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={onOpenSupport} className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+                  Contact
+                </button>
+              </li>
               <li><a href="#" className={`hover:text-purple-500 transition-colors ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>Status</a></li>
+              <li>
+                <button
+                  type="button"
+                  onClick={onOpenPrivateWorkspace}
+                  className={`inline-flex items-center gap-1.5 text-left hover:text-purple-500 transition-colors ${privateAuthorized ? 'text-emerald-400 font-medium' : isDark ? 'text-gray-400' : 'text-gray-600'
+                    }`}
+                >
+                  <Lock className="w-3 h-3 opacity-70" />
+                  <span>{privateAuthorized ? 'Private Workspace (Active)' : 'Private Workspace'}</span>
+                </button>
+              </li>
             </ul>
           </div>
         </div>
-        
+
         <div className={`mt-8 pt-8 border-t text-center ${isDark ? 'border-gray-800 text-gray-400' : 'border-gray-200 text-gray-600'}`}>
-          <p>&copy; 2025 ShortLoom. All rights reserved.</p>
+          <p>&copy; 2026 EditorsHall. All rights reserved.</p>
         </div>
       </div>
     </footer>
@@ -1829,12 +1830,54 @@ const Footer: React.FC = () => {
 
 // Main App Component with Processing Options Integration
 const ShortLoomApp: React.FC = () => {
-  const [isDark, setIsDark] = useState(false);
+  const [isDark, setIsDark] = useState(true);
   const [clips, setClips] = useState<VideoClip[]>([]);
   const [libraryClips, setLibraryClips] = useState<VideoClip[]>([]);
-  const [activeView, setActiveView] = useState<'create' | 'library' | 'tools'>('create');
+  const [activeView, setActiveView] = useState<'create' | 'library' | 'tools' | 'how-it-works' | 'support' | 'admin'>(() => {
+    if (window.location.pathname === '/support') return 'support';
+    if (window.location.pathname === '/admin') return 'admin';
+    return 'tools';
+  });
+
+  const navigateView = useCallback((v: 'create' | 'library' | 'tools' | 'how-it-works' | 'support' | 'admin') => {
+    setActiveView(v);
+    try {
+      const targetPath = v === 'support' ? '/support' : v === 'admin' ? '/admin' : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
+    } catch {
+      // Ignore history restrictions
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (window.location.pathname === '/support') {
+        setActiveView('support');
+      } else if (window.location.pathname === '/admin') {
+        setActiveView('admin');
+      } else {
+        setActiveView((prev) => (prev === 'support' || prev === 'admin' ? 'tools' : prev));
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+  const [privateAuthorized, setPrivateAuthorized] = useState<boolean>(false);
+  const [privateChecked, setPrivateChecked] = useState<boolean>(false);
+  const [showPrivateModal, setShowPrivateModal] = useState<boolean>(false);
   const [profile, setProfile] = useState<AccountProfile | null>(null);
   const [showAccountModal, setShowAccountModal] = useState(false);
+  const [showWaitlistModal, setShowWaitlistModal] = useState(false);
+  const [waitlistSource, setWaitlistSource] = useState<string>('account_modal');
+
+  const openProWaitlist = (source = 'account_modal') => {
+    setWaitlistSource(source);
+    setShowAccountModal(false);
+    setShowWaitlistModal(true);
+  };
 
   // My Library Batch Export Queue
   const [selectedLibraryIds, setSelectedLibraryIds] = useState<string[]>([]);
@@ -1868,7 +1911,7 @@ const ShortLoomApp: React.FC = () => {
 
   const scrollToUpload = () => {
     setActiveView('create');
-    setTimeout(() => document.getElementById('demo')?.scrollIntoView({ behavior: 'smooth' }), 50);
+    setTimeout(() => document.getElementById('upload-section')?.scrollIntoView({ behavior: 'smooth' }), 50);
   };
 
   const refreshLibraryAndProfile = useCallback(async () => {
@@ -1968,23 +2011,12 @@ const ShortLoomApp: React.FC = () => {
       setAiHashtags(Array.isArray(data.hashtags) ? data.hashtags : []);
       localStorage.setItem('shortloom_clips', JSON.stringify(data.clips || []));
       refreshLibraryAndProfile();
-      trackEvent(EventType.CLIP_GENERATED, {
-        clipCount: (data.clips || []).length,
-        source: 'youtube',
-        aspectRatio: options.aspectRatio,
-        quality: options.quality,
-      });
       setTimeout(() => {
         const resultsSection = document.querySelector('#generated-shorts');
         resultsSection?.scrollIntoView({ behavior: 'smooth' });
       }, 500);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Import failed. Please try again.');
-      trackEvent(EventType.ERROR, {
-        type: 'youtube_import_failed',
-        message: err instanceof Error ? err.message : 'Unknown error',
-        context: 'youtube_import_with_options',
-      });
     } finally {
       setIsImporting(false);
       setStageLabel('');
@@ -2000,15 +2032,6 @@ const ShortLoomApp: React.FC = () => {
     setStageLabel('Uploading video...');
     setError(null);
     setClips([]);
-
-    trackEvent(EventType.VIDEO_UPLOAD, {
-      fileName: options.file.name,
-      fileSize: options.file.size,
-      fileType: options.file.type,
-      sentiment: options.sentiment,
-      aspectRatio: options.aspectRatio,
-      quality: options.quality,
-    });
 
     try {
       const formData = new FormData();
@@ -2053,14 +2076,6 @@ const ShortLoomApp: React.FC = () => {
       localStorage.setItem('shortloom_clips', JSON.stringify(processedClips));
       refreshLibraryAndProfile();
 
-      trackEvent(EventType.CLIP_GENERATED, {
-        clipCount: processedClips.length,
-        source: 'upload',
-        sentiment: options.sentiment,
-        aspectRatio: options.aspectRatio,
-        quality: options.quality,
-      });
-
       setTimeout(() => {
         const resultsSection = document.querySelector('#generated-shorts');
         resultsSection?.scrollIntoView({ behavior: 'smooth' });
@@ -2068,11 +2083,6 @@ const ShortLoomApp: React.FC = () => {
     } catch (err) {
       console.error('Upload error:', err);
       setError(err instanceof Error ? err.message : 'Upload failed. Please try again.');
-      trackEvent(EventType.ERROR, {
-        type: 'upload_failed',
-        message: err instanceof Error ? err.message : 'Unknown error',
-        context: 'upload_with_options',
-      });
       setClips([]);
       setAiTitle(null);
       setAiDescription(null);
@@ -2160,26 +2170,15 @@ const ShortLoomApp: React.FC = () => {
     setIsImporting(true);
     setImportError(null);
 
-    trackEvent(EventType.VIDEO_UPLOAD, { 
-      source: 'youtube',
-      url: youtubeUrl.trim()
-    });
-
     const ytRegex = /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\/.+$/;
     if (!ytRegex.test(youtubeUrl.trim())) {
       setImportError('Please enter a valid YouTube link.');
       setIsImporting(false);
-      
-      trackEvent(EventType.ERROR, { 
-        type: 'youtube_validation_failed',
-        url: youtubeUrl.trim(),
-        context: 'youtube_import'
-      });
       return;
     }
 
     try {
-      const response = await fetch('http://localhost:5000/youtube-upload', {
+      const response = await makeAuthenticatedRequest(`${API_BASE_URL}/youtube-upload`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: youtubeUrl.trim() }),
@@ -2190,24 +2189,13 @@ const ShortLoomApp: React.FC = () => {
       const data = await response.json();
       setClips(data.clips || []);
       localStorage.setItem('shortloom_clips', JSON.stringify(data.clips || []));
-      
-      trackEvent(EventType.CLIP_GENERATED, { 
-        clipCount: (data.clips || []).length,
-        source: 'youtube'
-      });
-      
+
       setTimeout(() => {
         const resultsSection = document.querySelector('#generated-shorts');
         resultsSection?.scrollIntoView({ behavior: 'smooth' });
       }, 500);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Import failed. Please try again.');
-      
-      trackEvent(EventType.ERROR, { 
-        type: 'youtube_import_failed',
-        message: err instanceof Error ? err.message : 'Unknown error',
-        context: 'youtube_import'
-      });
     } finally {
       setIsImporting(false);
     }
@@ -2246,14 +2234,14 @@ const ShortLoomApp: React.FC = () => {
             prev.map((c) =>
               c.base_filename === ev.data.base_filename || c.filename === ev.data.base_filename
                 ? {
-                    ...c,
-                    url: ev.data.url,
-                    filename: ev.data.filename,
-                    base_filename: ev.data.base_filename,
-                    captions_added: ev.data.captions_added,
-                    srtUrl: ev.data.srtUrl,
-                    duration: ev.data.duration ?? c.duration,
-                  }
+                  ...c,
+                  url: ev.data.url,
+                  filename: ev.data.filename,
+                  base_filename: ev.data.base_filename,
+                  captions_added: ev.data.captions_added,
+                  srtUrl: ev.data.srtUrl,
+                  duration: ev.data.duration ?? c.duration,
+                }
                 : c
             )
           );
@@ -2278,12 +2266,21 @@ const ShortLoomApp: React.FC = () => {
         setUser(getCurrentUser());
         setToken(getTokens()?.access_token || null);
         refreshLibraryAndProfile();
+        if (getPrivateWorkspaceToken()) {
+          const okPriv = await verifyPrivateWorkspaceSession();
+          setPrivateAuthorized(okPriv);
+        } else {
+          const okCookie = await verifyPrivateWorkspaceSession();
+          setPrivateAuthorized(okCookie);
+        }
       } else if (getTokens()?.refresh_token) {
         const newAccessToken = await refreshTokenIfNeeded();
         if (newAccessToken) {
           setUser(getCurrentUser());
           setToken(newAccessToken);
           refreshLibraryAndProfile();
+          const okPriv = await verifyPrivateWorkspaceSession();
+          setPrivateAuthorized(okPriv);
         } else {
           setUser(null);
           setToken(null);
@@ -2292,6 +2289,7 @@ const ShortLoomApp: React.FC = () => {
         setUser(null);
         setToken(null);
       }
+      setPrivateChecked(true);
       setAuthChecked(true);
     };
     checkSession();
@@ -2301,10 +2299,6 @@ const ShortLoomApp: React.FC = () => {
     setUser(getCurrentUser());
     setToken(getTokens()?.access_token || null);
     refreshLibraryAndProfile();
-    trackEvent(EventType.USER_LOGIN, { 
-      action: 'login',
-      success: true
-    });
   };
 
   // Set up body classes for proper theming
@@ -2318,11 +2312,7 @@ const ShortLoomApp: React.FC = () => {
     }
   }, [isDark]);
 
-  React.useEffect(() => {
-    initAnalytics();
-  }, []);
-
-  if (!authChecked) {
+  if (!authChecked || !privateChecked) {
     return null;
   }
   if (!isLoggedIn()) {
@@ -2331,44 +2321,151 @@ const ShortLoomApp: React.FC = () => {
 
   const searchParams = new URLSearchParams(window.location.search);
   const editorClip = searchParams.get('editor') === '1' ? searchParams.get('clip') : null;
-  if (editorClip) {
+  if (editorClip && privateAuthorized) {
     return <ClipEditorWindow clipFilename={editorClip} />;
   }
 
+  const effectiveView =
+    (activeView === 'create' || activeView === 'admin') && !privateAuthorized ? 'tools' : activeView;
+
   return (
     <ThemeContext.Provider value={{ isDark, toggleTheme }}>
-      <div className={`min-h-screen transition-colors duration-300 overflow-x-hidden ${
-        isDark ? 'bg-gray-900 text-white' : 'bg-white text-gray-900'
-      }`}>
+      <div className={`min-h-screen transition-colors duration-300 overflow-x-hidden ${isDark ? 'bg-gray-900 text-white' : 'bg-white text-gray-900'
+        }`}>
         <Navigation
           userEmail={user?.email}
           profile={profile}
-          activeView={activeView}
+          activeView={effectiveView === 'admin' ? 'tools' : effectiveView}
           setActiveView={(v) => {
-            setActiveView(v);
+            if (v === 'create' && !privateAuthorized) {
+              navigateView('tools');
+              return;
+            }
+            navigateView(v);
             if (v === 'library') refreshLibraryAndProfile();
           }}
           libraryCount={libraryClips.length}
-          onOpenAccount={() => setShowAccountModal(true)}
+          privateAuthorized={privateAuthorized}
+          onOpenAccount={() => {
+            refreshLibraryAndProfile();
+            setShowAccountModal(true);
+          }}
           onLogout={logout}
         />
 
-        {activeView === 'tools' ? (
-          <ToolsHubPage isDark={isDark} />
-        ) : activeView === 'library' ? (
+        {effectiveView === 'admin' && privateAuthorized ? (
+          <PrivateAdminDashboard
+            isDark={isDark}
+            onBackToWorkspace={() => navigateView('tools')}
+          />
+        ) : effectiveView === 'support' ? (
+          <SupportCenterPage
+            isDark={isDark}
+            userEmail={user?.email}
+            isPrivateMode={privateAuthorized}
+            onBackToStudio={() => navigateView('tools')}
+          />
+        ) : effectiveView === 'tools' ? (
+          <ToolsHubPage
+            isDark={isDark}
+            isPrivateMode={privateAuthorized}
+            userEmail={user?.email}
+            accountProfile={profile}
+            onQuotaUpdated={refreshLibraryAndProfile}
+            onOpenProWaitlist={openProWaitlist}
+            onOpenShortsGenerator={() => {
+              if (privateAuthorized) navigateView('create');
+            }}
+            onOpenAdminDashboard={() => {
+              if (privateAuthorized) navigateView('admin');
+            }}
+            onOpenSupport={() => navigateView('support')}
+            onExitPrivateMode={async () => {
+              await logoutPrivateWorkspace();
+              setPrivateAuthorized(false);
+              navigateView('tools');
+            }}
+          />
+        ) : effectiveView === 'how-it-works' ? (
+          <div className="pt-20 min-h-screen">
+            <section className={`py-16 px-4 ${isDark ? 'bg-gray-900' : 'bg-white'}`}>
+              <div className="max-w-5xl mx-auto text-center space-y-4 mb-12">
+                <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-purple-500/15 text-purple-400 text-xs font-semibold">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  EditorsHall Captions Workflow
+                </span>
+                <h1 className="text-3xl sm:text-4xl font-extrabold">
+                  How EditorsHall AI Captions Works
+                </h1>
+                <p className={`text-sm sm:text-base max-w-2xl mx-auto ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+                  Upload your video, automatically detect spoken language, generate Romanized phonetic captions or native subtitles, customize visually on the canvas, and export.
+                </p>
+              </div>
+              <div className="max-w-6xl mx-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                {[
+                  {
+                    icon: Upload,
+                    title: '1. Upload Video',
+                    desc: 'Drop MP4, MOV, or WebM clips with automatic aspect-ratio detection (9:16, 16:9, 1:1, 4:5).',
+                  },
+                  {
+                    icon: Captions,
+                    title: '2. Phonetic Transliteration',
+                    desc: 'Recognizes Telugu, Hindi, Tamil, Kannada, Malayalam & English and renders spoken Romanized captions.',
+                  },
+                  {
+                    icon: Settings,
+                    title: '3. Drag, Resize & Style',
+                    desc: 'Pick from 30 creator presets, drag or resize captions directly on canvas, and tweak thin controls.',
+                  },
+                  {
+                    icon: Download,
+                    title: '4. Export MP4 & Subtitles',
+                    desc: 'Export WYSIWYG burned MP4 keeping original audio untouched, plus SRT, VTT & Romanized TXT.',
+                  },
+                ].map((step, i) => (
+                  <div
+                    key={i}
+                    className={`p-6 rounded-2xl border text-center ${isDark ? 'bg-gray-800/70 border-gray-700' : 'bg-gray-50 border-gray-200'
+                      }`}
+                  >
+                    <div className="w-14 h-14 mx-auto mb-4 rounded-xl bg-purple-600/20 text-purple-400 flex items-center justify-center">
+                      <step.icon className="w-7 h-7" />
+                    </div>
+                    <h3 className="font-bold mb-2">{step.title}</h3>
+                    <p className={`text-xs leading-relaxed ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+                      {step.desc}
+                    </p>
+                  </div>
+                ))}
+              </div>
+              <div className="text-center mt-10">
+                <button
+                  type="button"
+                  onClick={() => setActiveView('tools')}
+                  className="px-6 py-3 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white font-bold text-sm shadow-lg"
+                >
+                  Open AI Captions Studio →
+                </button>
+              </div>
+            </section>
+          </div>
+        ) : effectiveView === 'library' ? (
           <div className="pt-20 min-h-screen">
             {libraryClips.length === 0 ? (
               <div className="max-w-2xl mx-auto py-24 px-4 text-center">
                 <FolderOpen className="w-14 h-14 mx-auto text-purple-500 mb-4" />
                 <h2 className="text-2xl font-bold mb-2">Your Library is Empty</h2>
                 <p className={`mb-6 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
-                  Upload a video or import a YouTube link to generate your first short clips.
+                  {privateAuthorized
+                    ? 'Upload a video or import a YouTube link to generate clips saved to your library.'
+                    : 'Open the AI Captions Studio to upload videos and export synchronized captions and subtitles.'}
                 </p>
                 <button
-                  onClick={() => setActiveView('create')}
+                  onClick={() => navigateView(privateAuthorized ? 'create' : 'tools')}
                   className="bg-gradient-to-r from-purple-500 to-pink-500 text-white px-6 py-3 rounded-xl font-semibold"
                 >
-                  Create Your First Short
+                  {privateAuthorized ? 'Create Your First Short' : 'Open AI Captions Studio'}
                 </button>
               </div>
             ) : (
@@ -2376,9 +2473,8 @@ const ShortLoomApp: React.FC = () => {
                 {/* Batch Export Queue Bar */}
                 <div className="max-w-7xl mx-auto px-4 pt-6">
                   <div
-                    className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
-                      isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200 shadow-sm'
-                    }`}
+                    className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200 shadow-sm'
+                      }`}
                   >
                     <div className="flex items-center gap-3">
                       <button
@@ -2389,11 +2485,10 @@ const ShortLoomApp: React.FC = () => {
                             selectedLibraryIds.length === allIds.length ? [] : allIds
                           );
                         }}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-                          isDark
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${isDark
                             ? 'bg-gray-700 border-gray-600 text-gray-200'
                             : 'bg-gray-100 border-gray-300 text-gray-800'
-                        }`}
+                          }`}
                       >
                         {selectedLibraryIds.length === libraryClips.length && libraryClips.length > 0
                           ? 'Deselect All'
@@ -2413,9 +2508,8 @@ const ShortLoomApp: React.FC = () => {
                       <select
                         value={batchRatio}
                         onChange={(e) => setBatchRatio(e.target.value as typeof batchRatio)}
-                        className={`px-2.5 py-1.5 rounded-lg border ${
-                          isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
-                        }`}
+                        className={`px-2.5 py-1.5 rounded-lg border ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300 text-gray-900'
+                          }`}
                       >
                         <option value="keep">Keep Ratio</option>
                         <option value="9:16">Batch 9:16</option>
@@ -2481,7 +2575,7 @@ const ShortLoomApp: React.FC = () => {
         ) : (
           <>
             <Hero onScrollToUpload={scrollToUpload} />
-            <UploadForm 
+            <UploadForm
               onUpload={handleUpload}
               isProcessing={isProcessing}
               progress={progress}
@@ -2523,11 +2617,11 @@ const ShortLoomApp: React.FC = () => {
                   engagement: typeof clip.engagement === 'object' && clip.engagement !== null
                     ? clip.engagement
                     : {
-                        predictedViews: Math.floor((clip.score || 80) * 100),
-                        predictedLikes: Math.floor((clip.score || 80) * 10),
-                        predictedShares: Math.floor((clip.score || 80)),
-                        viralPotential: Math.round(clip.score || 80),
-                      },
+                      predictedViews: Math.floor((clip.score || 80) * 100),
+                      predictedLikes: Math.floor((clip.score || 80) * 10),
+                      predictedShares: Math.floor((clip.score || 80)),
+                      viralPotential: Math.round(clip.score || 80),
+                    },
                 }))}
                 onDeleteClip={handleDeleteClip}
                 onClipUpdated={(updated) => {
@@ -2545,17 +2639,16 @@ const ShortLoomApp: React.FC = () => {
             </div>
             <HowItWorks />
             <Features />
-            <Pricing />
-            <Newsletter />
+            <Pricing onOpenProWaitlist={openProWaitlist} />
+            <Newsletter onOpenProWaitlist={openProWaitlist} onOpenSupport={() => navigateView('support')} />
           </>
         )}
 
         {/* Account & Quota Modal */}
         {showAccountModal && (
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-            <div className={`max-w-md w-full rounded-2xl p-6 shadow-2xl border ${
-              isDark ? 'bg-gray-800 border-gray-700 text-white' : 'bg-white border-gray-200 text-gray-900'
-            }`}>
+            <div className={`max-w-md w-full rounded-2xl p-6 shadow-2xl border ${isDark ? 'bg-gray-800 border-gray-700 text-white' : 'bg-white border-gray-200 text-gray-900'
+              }`}>
               <div className="flex items-center justify-between mb-4">
                 <h3 className="text-xl font-bold">Account &amp; Usage</h3>
                 <button onClick={() => setShowAccountModal(false)} className="p-1.5 rounded-lg hover:bg-gray-500/20">
@@ -2563,49 +2656,164 @@ const ShortLoomApp: React.FC = () => {
                 </button>
               </div>
               <div className="space-y-4 text-sm">
-                <div className="flex justify-between">
+                <div className="flex justify-between gap-3">
                   <span className="text-gray-400">Signed in as</span>
-                  <span className="font-medium">{profile?.email || user?.email}</span>
+                  <span className="font-medium truncate">{profile?.email || user?.email}</span>
+                </div>
+                {profile?.user_id && (
+                  <div className="flex justify-between gap-3">
+                    <span className="text-gray-400">Account ID</span>
+                    <span className="font-mono text-xs text-gray-300">{profile.user_id}</span>
+                  </div>
+                )}
+                <div className="flex justify-between items-center gap-3">
+                  <span className="text-gray-400">Account Status</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
+                      (profile?.account_status || 'Active').toLowerCase() === 'suspended'
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    }`}
+                  >
+                    {profile?.account_status || 'Active'}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center gap-3">
+                  <span className="text-gray-400">Email Verification</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
+                      profile?.email_verified
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    }`}
+                  >
+                    {profile?.email_verified ? 'Verified' : 'Unverified'}
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-400">Current Plan</span>
-                  <span className="font-bold uppercase text-purple-500">{profile?.plan || 'free'}</span>
+                  <span className="font-bold uppercase text-purple-400">{profile?.plan || 'free'}</span>
                 </div>
-                <div>
-                  <div className="flex justify-between mb-1">
-                    <span className="text-gray-400">Clips Quota</span>
-                    <span className="font-mono">
-                      {profile?.clips_generated ?? 0} / {profile?.quota_limit ?? 50}
-                    </span>
+                {profile?.created_at && (
+                  <div className="flex justify-between gap-3 text-xs">
+                    <span className="text-gray-400">Member Since</span>
+                    <span className="text-gray-300 font-mono">{profile.created_at}</span>
                   </div>
-                  <div className="w-full h-2.5 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-purple-500 to-pink-500"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.round(((profile?.clips_generated ?? 0) / Math.max(1, profile?.quota_limit ?? 50)) * 100)
-                        )}%`,
-                      }}
-                    />
+                )}
+                {profile?.last_login_at && (
+                  <div className="flex justify-between gap-3 text-xs">
+                    <span className="text-gray-400">Last Login</span>
+                    <span className="text-gray-300 font-mono">{profile.last_login_at}</span>
                   </div>
-                </div>
-                <button
-                  onClick={async () => {
-                    const nextPlan = profile?.plan === 'pro' ? 'free' : 'pro';
-                    const updated = await upgradeAccountPlan(nextPlan).catch(() => null);
-                    if (updated) setProfile(updated);
-                  }}
-                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-purple-500 to-pink-500 text-white font-semibold"
-                >
-                  {profile?.plan === 'pro' ? 'Switch to Free Plan (Demo)' : 'Upgrade to Pro Plan (Demo)'}
-                </button>
+                )}
+
+                {profile ? (
+                  <>
+                    <div className="p-3.5 rounded-xl bg-gray-900/60 border border-gray-700/80 space-y-2.5">
+                      <div className="flex justify-between items-center">
+                        <span className="text-gray-300 font-medium">
+                          Today&apos;s Quota (Day {profile.day_number})
+                        </span>
+                        <span className="font-mono font-bold">
+                          {profile.daily_used} / {profile.daily_limit}
+                        </span>
+                      </div>
+                      <div className="w-full h-2.5 rounded-full bg-gray-700 overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${
+                            profile.daily_remaining <= 0
+                              ? 'bg-rose-500'
+                              : 'bg-gradient-to-r from-purple-500 to-pink-500'
+                          }`}
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round((profile.daily_used / Math.max(1, profile.daily_limit)) * 100)
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="flex justify-between text-xs text-gray-400">
+                        <span>
+                          Remaining today:{' '}
+                          <strong className={profile.daily_remaining > 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                            {profile.daily_remaining}
+                          </strong>
+                        </span>
+                        <span>Resets at 12:00 AM IST</span>
+                      </div>
+                      {profile.daily_reserved > 0 && (
+                        <div className="text-[11px] text-amber-300">
+                          {profile.daily_reserved} generation currently in progress
+                        </div>
+                      )}
+                    </div>
+
+                    {profile.daily_remaining <= 0 ? (
+                      <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200">
+                        You have used all {profile.daily_limit} generation{profile.daily_limit === 1 ? '' : 's'} for Day {profile.day_number}. Next reset: 12:00 AM IST ({profile.quota_date_ist}).
+                      </div>
+                    ) : (
+                      <div className="text-xs text-gray-400">
+                        Free accounts follow our alternating IST schedule (Day 1: 3, Day 2: 1, Day 3: 3, Day 4: 1...). Lifetime successful generations: <strong className="text-gray-200">{profile.lifetime_generations ?? profile.clips_generated}</strong>.
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="text-xs text-gray-400">Loading live usage from backend...</div>
+                )}
+
+                {profile?.plan !== 'pro' && (
+                  <div className="pt-2 border-t border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => openProWaitlist('account_modal')}
+                      className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-white text-xs font-bold shadow-lg inline-flex items-center justify-center gap-2 transition"
+                    >
+                      <Sparkles className="w-4 h-4" />
+                      <span>Upgrade to Pro</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>
         )}
 
-        <Footer />
+        <ProWaitlistModal
+          isOpen={showWaitlistModal}
+          onClose={() => setShowWaitlistModal(false)}
+          isDark={isDark}
+          profile={profile}
+          isAuthenticated={isLoggedIn()}
+          initialSource={waitlistSource}
+          onRequireAuth={() => {
+            logout();
+          }}
+        />
+
+        <Footer
+          privateAuthorized={privateAuthorized}
+          onOpenSupport={() => navigateView('support')}
+          onOpenPrivateWorkspace={() => {
+            if (privateAuthorized) {
+              navigateView('tools');
+            } else {
+              setShowPrivateModal(true);
+            }
+          }}
+        />
+
+        <PrivateWorkspaceAuthModal
+          isOpen={showPrivateModal}
+          onClose={() => setShowPrivateModal(false)}
+          onAuthenticated={() => {
+            setPrivateAuthorized(true);
+            setActiveView('tools');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          isDark={isDark}
+        />
       </div>
     </ThemeContext.Provider>
   );

@@ -57,3 +57,47 @@ html, body, #root {
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+/* Caption Studio Live Animations */
+@keyframes capPopIn {
+  0% { transform: scale(0.84); opacity: 0.25; }
+  65% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes capBounceWord {
+  0% { transform: translateY(4px) scale(0.92); }
+  50% { transform: translateY(-3px) scale(1.08); }
+  100% { transform: translateY(0) scale(1.03); }
+}
+@keyframes capFadeIn {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+@keyframes capSlideUp {
+  0% { transform: translateY(10px); opacity: 0; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+@keyframes capScaleIn {
+  0% { transform: scale(1.22); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes capGlitchJitter {
+  0%, 100% { transform: translate(0, 0); }
+  20% { transform: translate(-1.5px, 1px); }
+  40% { transform: translate(1.5px, -1px); }
+  60% { transform: translate(-1px, -0.5px); }
+  80% { transform: translate(1px, 0.5px); }
+}
+@keyframes capArcadeStep {
+  0% { transform: scale(0.9); filter: brightness(1.4); }
+  50% { transform: scale(1.04); filter: brightness(1.1); }
+  100% { transform: scale(1); filter: brightness(1); }
+}
+
+.cap-anim-pop { animation: capPopIn var(--cap-dur, 240ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.cap-anim-fade { animation: capFadeIn var(--cap-dur, 260ms) ease-out both; }
+.cap-anim-slide { animation: capSlideUp var(--cap-dur, 240ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.cap-anim-scale-in { animation: capScaleIn var(--cap-dur, 220ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.cap-anim-glitch { animation: capGlitchJitter var(--cap-dur, 280ms) steps(2, end) infinite; }
+.cap-anim-arcade { animation: capArcadeStep var(--cap-dur, 200ms) steps(3, end) both; }
+.cap-word-bounce { display: inline-block; animation: capBounceWord 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }

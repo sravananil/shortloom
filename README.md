@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="frontend/src/assets/shortloom_logo_blue.png" alt="ShortLoom Logo" width="84" />
+<img src="frontend/public/editorshall-logo.png" alt="EditorsHall Logo" width="88" />
 
-# ShortLoom
+# EditorsHall (built on ShortLoom)
 
-**End-to-End AI Short-Form Video Creation, Multi-Track NLE Studio, 3D Parallax B-Roll, Thumbnail Studio & Viral Trend Intelligence Platform**
+**Production AI Captions & Subtitle Generator with Phonetic Romanization, 31 Creator Style Presets & WYSIWYG Export — plus Private Creator Tools & Admin Control Room**
 
-[![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite%20%2B%20Tailwind-2563EB?style=flat-square)](frontend/package.json)
-[![Backend](https://img.shields.io/badge/Backend-Flask%20%2B%20OpenCV%20%2B%20FFmpeg-0EA5E9?style=flat-square)](backend/server.py)
-[![3D & Depth](https://img.shields.io/badge/3D%20%26%20Depth-Three.js%20%2B%20Depth--Anything--V2-38BDF8?style=flat-square)](PROJECT_END_TO_END.md)
-[![AI + Trends](https://img.shields.io/badge/AI%20%2B%20Trends-Gemini%20%2F%20Gemma%20%2B%20Apify-10B981?style=flat-square)](PROJECT_END_TO_END.md)
+[![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite%206%20%2B%20Tailwind-2563EB?style=flat-square)](frontend/package.json)
+[![Backend](https://img.shields.io/badge/Backend-Flask%20%2B%20Whisper%20%2B%20FFmpeg-0EA5E9?style=flat-square)](backend/server.py)
+[![ASR](https://img.shields.io/badge/Captions%20ASR-Offline%20Whisper%20(Zero%20API%20Cost)-10B981?style=flat-square)](backend/captions_engine.py)
+[![Architecture](https://img.shields.io/badge/Docs-Complete%20End--to--End-7C3AED?style=flat-square)](PROJECT_END_TO_END.md)
 
-[Architecture](#-system-architecture) • [Core Capabilities](#-end-to-end-product-capabilities) • [AI & Offline Engines](#-ai-models-offline-cv--scraping-stack) • [API Reference](#-backend-rest-api-summary) • [Quick Start](#-quick-start-local-setup)
+[Architecture](#-system-architecture) • [AI Captions Flagship](#-public-flagship-ai-captions--subtitle-generator) • [Production Hardening](#-production-security-quotas--reliability) • [Private Workspace & Admin](#-private-workspace--administrator-dashboard) • [Quick Start](#-quick-start-local-setup)
 
 </div>
 
@@ -19,25 +19,49 @@
 
 ## Overview
 
-**ShortLoom** turns long-form videos, raw recordings, or YouTube URLs into publish-ready **YouTube Shorts, Instagram Reels, and TikTok** clips—eliminating tool fragmentation across clippers, captioners, video editors, thumbnail designers, background removers, voice tools, and metadata writers.
+**EditorsHall** is the public product release built on the **ShortLoom** monorepo. For public launch, the workspace opens directly into the **EditorsHall Creator Tools Workspace**, spotlighting the **AI Captions & Subtitle Generator** while gating the internal **AI Shorts Generator**, **Multi-Track Studio Editor**, **Thumbnail Studio**, **Background Remover**, and **Voice Changer & TTS Templates** behind an authenticated **Private Workspace** for internal testing and staged releases.
 
-Instead of blindly slicing videos into rigid fixed-time intervals, ShortLoom inspects faces, motion, scene cuts, and speech pauses to isolate high-engagement moments, opens them in a CapCut-inspired multi-track studio editor, and pairs them with a standalone **Dark Obsidian A–Z Thumbnail Studio**, offline **Background Remover**, **Voice Changer / TTS Templates**, **180° Neural 3D Frame B-Roll**, and live **Gemini + Apify** trend intelligence.
-
-For full implementation details, see [PROJECT_END_TO_END.md](PROJECT_END_TO_END.md).
+> **Complete Documentation:** See [PROJECT_END_TO_END.md](PROJECT_END_TO_END.md) for full database schemas, execution lifecycles, and all 82 REST endpoints, and [EDITORSHALL_DEPLOYMENT.md](EDITORSHALL_DEPLOYMENT.md) for production hosting setup.
 
 ---
 
-## Why ShortLoom Exists
+## Public Flagship: AI Captions & Subtitle Generator
 
-| Creator Bottleneck Before | How ShortLoom Solves It |
-| :--- | :--- |
-| **Dumb Time-Interval Slicing** cuts mid-sentence or misses peak action. | **`VideoAnalyzer`** combines face detection, optical-flow motion weights by category, `PySceneDetect` shot cuts, and `Vosk` speech pauses to extract natural **15–55s** highlights. |
-| **5+ Disconnected Apps** (downloader → clipper → captioner → NLE → thumbnail maker → AI writer). | Single unified workflow from URL/upload to Studio NLE edit, cover design, and viral metadata export. |
-| **Missing Studio B-Roll** when creators forget extra camera angles. | **3D Frame Studio** & **Custom Depth (Three.js)** transform any video frame or photo into a 180° 5-layer depth-inpainted parallax video without hallucinating fake rooms. |
-| **Broken Vertical Crops on Podcasts/Interviews.** | **Two-Face Split-Screen (`9:16`)** stacks left/right speakers top-and-bottom; **Dynamic Face Tracking** smoothly follows speaker motion. |
-| **Blank-Canvas Paralysis for New Creators.** | **8 Built-In Creator Templates** feature interactive **Demo** video previews, 4-step UI guides, and non-destructive 1-click **Use** insertion on the timeline. |
-| **Generic AI Titles & Opaque Quota Errors.** | **Gemini / Gemma + Apify** fuses your video summary paragraph, Vosk transcript, live scraped niche hooks/hashtags, and optional competitor reference URLs while showing exact `RPM / TPM / RPD` quotas per model. |
-| **Offline-First Utilities Needed.** | Thumbnail Studio, Hybrid Background Removal, Object Inpaint, Super Sharp/HDR, and 7 Voice Changer/TTS Templates run locally with zero cloud AI fees. |
+Built in [`CaptionsGeneratorTool.tsx`](frontend/src/components/CaptionsGeneratorTool.tsx), [`CaptionOverlayPreview.tsx`](frontend/src/components/CaptionOverlayPreview.tsx), and [`backend/captions_engine.py`](backend/captions_engine.py):
+
+- **Phonetic Transliteration (Primary Mode A):** Converts spoken Indian and regional speech (e.g., Telugu, Hindi, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi) into readable **Romanized phonetics** preserving spoken pronunciation **without translating meaning or altering audio** (e.g., `"ఇక్కడ ఉన్న ప్రతి ఒక్కరికీ నమస్కారం"` → `"Ekkada Vunna Prathi Okkariki Namaskaram"`). Also supports **Original Native Script (Mode B)** and **Translation Subtitles (Mode C)** across **17 language options**.
+- **Zero-API-Cost Local Transcription:** Runs **OpenAI Whisper (`small`)** locally on CUDA/CPU under thread-safe locks, with offline Indic phonetic script tables and `allow_cloud_asr = 'false'` by default.
+- **31 Creator Style Presets + Searchable Library:** Organized across categories (*Viral & Social Media*, *Podcast & Interview*, *Reels & Shorts*, *Educational*, *Cinematic*, *Gaming*, *Minimal*, etc.) in [`captionPresets.ts`](frontend/src/types/captionPresets.ts) and [`CaptionPresetsLibraryModal.tsx`](frontend/src/components/CaptionPresetsLibraryModal.tsx) with favorites & recently-used tracking.
+- **Interactive Canvas Manipulation & Dynamic Aspect Ratios:** Switch live between `Original`, `9:16`, `16:9`, `1:1`, and `4:5`; click, drag anywhere on the video canvas, resize handles, snap to guides, and edit cues/timestamps inline.
+- **Single-Source-of-Truth WYSIWYG Export:** Uses **48 bundled Google Font `.ttf` files** (`backend/fonts/`) mapped consistently between browser preview and FFmpeg/ASS rendering (`burn_captions_video`) to export MP4 alongside `.srt`, `.vtt`, and native/Romanized `.txt`.
+
+---
+
+## Production Security, Quotas & Reliability
+
+1. **Strict Upload & Concurrency Guards ([`media_guard.py`](backend/media_guard.py)):**
+   - Enforces a **90-second maximum video duration** (`<= 90.0s`) independently on frontend and backend (`FFmpeg` probing, container magic-byte inspection, MIME rejection, audio-track verification, frame decode checks).
+   - Enforces **1 active upload (`upload_locks`, 300s TTL)** and **1 active generation job** per user (`409 Conflict` on parallel calls).
+2. **Alternating IST Daily Quotas (`Asia/Kolkata`):**
+   - Free accounts follow a backend-enforced alternating schedule anchored to registration date (`users.created_at`): **Day 1 = 3**, **Day 2 = 1**, **Day 3 = 3**, **Day 4 = 1**, continuing indefinitely.
+   - Backed by atomic `quota_reservations` and `Idempotency-Key` support: consumed only on completion, cleanly released on failure/cancellation.
+3. **Bounded Worker Pool & Crash Recovery:**
+   - `ThreadPoolExecutor(max_workers=2)` processes `queued → processing` jobs with explicit FFmpeg timeouts, terminal-state immutability, partial export cleanup, dead-PID restart recovery, and background `_run_maintenance_sweep` hygiene.
+4. **Hardened Auth, Suspension & Private Media Ownership:**
+   - JWT access/refresh rotation, HttpOnly `eh_access_session` cookie, server-side `/logout` revocation (`revoked_tokens`), hashed OTP/reset 5-attempt lockouts with `token_version` invalidation, immediate suspended-account blocking (`403`), and authenticated ownership enforcement on `/static/captions_tool/*` and `/static/clips/*`.
+5. **No Demo Bypasses + Pro Waitlist:**
+   - `/demo-login` (`404`) and `/upgrade-plan` billing bypasses (`403 PRO_COMING_SOON`) are disabled; **Upgrade to Pro** opens [`ProWaitlistModal.tsx`](frontend/src/components/ProWaitlistModal.tsx) (`pro_waitlist`).
+6. **Support Center (`/support`) & Excel/CSV Exports ([`support_xlsx.py`](backend/support_xlsx.py)):**
+   - Dedicated feedback/ticket portal (`SupportCenterPage.tsx`), CAK welcome announcement popup (`CaptionsWelcomeSupportPopup.tsx`), 5-star ratings, duplicate deduplication, and zero-dependency `.xlsx` / `.csv` exports.
+
+---
+
+## Private Workspace & Administrator Dashboard
+
+- Discreetly unlocked from the footer **Private Workspace** link via timing-safe server-side password verification (`PRIVATE_WORKSPACE_PASSWORD_HASH` / `PRIVATE_WORKSPACE_PASSWORD`), rate limiting (`429`), HttpOnly session cookies, and `X-Private-Token`.
+- **Admin Dashboard (`/admin`, [`PrivateAdminDashboard.tsx`](frontend/src/components/PrivateAdminDashboard.tsx)):** Protected in both React and 12 backend `/admin/*` & `/support/admin/*` endpoints across **11 sections**:
+  - `Overview` • `Analytics` • `Users` (search, suspend/reactivate) • `Video Generation` (inspect & recover stuck jobs) • `Usage & Quotas` (IST ledger) • `Support & Complaints` • `Pro Waitlist` • `Feedback & Ratings` • `Database Management` (table counts & cleanup sweep) • `System Health` (CUDA/FFmpeg/Whisper status) • `Application Settings` (`Locked Launch Policy` read-only vs. `Enforced Live` settings).
+- **Private Internal Tools (`Private Workspace` Only):** AI Shorts Generator (`App.tsx`), Multi-Track NLE Studio (`ClipEditorWindow.tsx`), 180° Depth-Anything-V2 3D B-Roll (`Frame3DModal.tsx`, Three.js `CustomDepthStudioModal.tsx`), Thumbnail Studio (`ThumbnailStudioTool.tsx`), Background Remover (`BackgroundRemoverTool.tsx`), and Voice Changer & TTS (`VoiceTemplateTool.tsx`).
 
 ---
 
@@ -45,98 +69,36 @@ For full implementation details, see [PROJECT_END_TO_END.md](PROJECT_END_TO_END.
 
 ```mermaid
 flowchart LR
-  UI["React 19 + Vite + Tailwind + Three.js Frontend"] -->|JWT Auth + REST/JSON| API["Flask API Server (backend/server.py)"]
-  API --> DB["SQLite (shortloom_users.db)"]
-  API --> FS["Asset & Sidecar Store (uploads/, static/clips, music, sfx, overlays)"]
-  API --> CV["OpenCV + face_recognition + PySceneDetect + SciPy"]
-  API --> STT["Vosk Offline Speech Recognition (EN)"]
-  API --> DEPTH["Depth-Anything-V2 (CUDA/CPU) + PyTorch grid_sample"]
-  API --> FFMPEG["FFmpeg Multi-Pass Compositor & Audio Mixer"]
-  API -->|Live Niche & Reference Scrape| APIFY["Apify Actors API + SQLite trend_cache"]
-  API -->|Viral Hooks & Metadata| GEMINI["Google Gemini / Gemma Cascade API"]
+  UI["React 19 + Vite 6 + Tailwind + Three.js"] -->|JWT + Cookie + X-Private-Token| API["Flask Server (backend/server.py)"]
+  API --> DB["SQLite WAL (15 tables, shortloom_users.db)"]
+  API --> GUARD["Media Guard (media_guard.py)"]
+  API --> POOL["ThreadPoolExecutor (max_workers=2)"]
+  POOL --> CAP["Captions Engine (captions_engine.py)"]
+  CAP --> WHISPER["Local Whisper (small CUDA/CPU) + Indic Phonetics"]
+  CAP --> FFMPEG["FFmpeg + 48 Fonts -> ASS MP4 / SRT / VTT / TXT"]
+  API --> XLSX["OOXML Excel Builder (support_xlsx.py)"]
+  API -->|Private Tools| PRIV["OpenCV / PySceneDetect / Vosk / Depth-Anything-V2 / Gemini + Apify"]
 ```
-
-### Key Architectural Patterns
-- **Async Background Jobs (`/upload`, `/youtube-upload`):** Immediately return `202 Accepted` with a `job_id`, while the frontend polls `/job-status/<job_id>` for live stage progress (`downloading` → `cropping` → `analyzing` → `clipping` → `metadata` → `completed`).
-- **Non-Destructive Sidecar Projects:** Each clip preserves an immutable `base_filename`, a mutable `rendered_filename`, and a `<base>_proj.json` sidecar storing timeline cuts, transitions, caption styles, overlays, audio segments, depth settings, and retention bars.
-- **Cross-Tab Live Sync:** Editing opens in a dedicated Studio tab (`/?editor=1&clip=...`) preceded by the ShortLoom animated logo intro (`/static/branding/logo-animation.mp4`) and syncs saved renders back via `BroadcastChannel('shortloom_editor')`.
-
----
-
-## End-to-End Product Capabilities
-
-### 1. Auth, Quotas & Demo Access
-- Split-screen authentication ([`AuthSplitScreen.tsx`](frontend/src/components/AuthSplitScreen.tsx)) with JWT `HS256` access + auto-refresh tokens, 6-digit password reset flow, Free (`50` clips) / Pro (`1000` clips) quotas, per-IP rate limiting, and **1-Click Demo Login** (`/demo-login`).
-
-### 2. Content-Aware Clip Ingestion & Extraction
-- Local video uploads up to **500 MB** (`.mp4`, `.avi`, `.mov`, `.mkv`, `.wmv`, `.flv`) and multi-client `yt_dlp` **YouTube URL** import.
-- Pre-processing configuration for emotion filter (`Happy`, `Funny`, `Emotional`), aspect ratio (`9:16`, `16:9`, `1:1`), quality (`720p`, `1080p`, `4K`), **Two-Face Split-Screen**, offline **Vosk English Captions**, content category, target platform, **"What Does This Video Cover?"** context, **Gemini/Gemma model picker**, live **Apify trends** toggle, and optional **Reference / Competitor URL**.
-
-### 3. Multi-Track Studio NLE Editor ([`ClipEditorWindow.tsx`](frontend/src/components/ClipEditorWindow.tsx))
-- **Multi-Track Timeline:** Resizable tracks (`Overlays`, `Captions`, `Main Track`, `Audio`) with horizontal clip dragging, snap-to-playhead splitting (`Ctrl+B`), merging (`Ctrl+M`), deletion (`Delete`), undo/redo (`Ctrl+Z` / `Ctrl+Y`), and playback (`Space`).
-- **Captions & Script:** Offline Vosk word-timed `.vtt`/`.ass` generation, inline cue editing, text-based cutting (delete video by deleting transcript segments), 4 caption presets (`Classic`, `Bold Pop`, `Karaoke` word highlight, `Box Pill`), draggable canvas positioning, and **Saved Brand Kits**.
-- **Creator Framing & Retention Tools:** Dynamic Face-Tracking Auto-Reframe, Cover vs. Blur-Fill (`_build_blur_fill_filter`), Dead Air Silence Removal (`silencedetect`), Retention Auto-Zoom Punch-Ins, Top Hook Banner, Completion Progress Bar, and Audio Waveform Visualizer (`showwaves`).
-- **Audio Studio:** Master clip volume, **1-Click Voice Studio Enhance** (`highpass=f=85` + `acompressor` + `-14 LUFS loudnorm`), **Auto-Duck Music** (`sidechaincompress`), custom audio track upload with per-clip Fade In/Out, and a built-in **6-SFX synthesized WAV pack** (`Fast Whoosh`, `Bubble Pop`, `Tension Riser`, `Sparkle Ding`, `Camera Shutter`, `Sub Bass Hit`).
-- **AI Depth Effects & 180° 3D B-Roll:**
-  - **Studio Background Bokeh** & **Text Behind Person** powered by `Depth-Anything-V2` masks.
-  - **3D Frame Studio ([`Frame3DModal.tsx`](frontend/src/components/Frame3DModal.tsx)):** Interactive mouse-tilt HTML5 parallax preview + Inferno depth map + 4 camera presets (`Studio Orbit`, `3D Push-In`, `Wide Curved Arc`, `Handheld Parallax`) rendered via CUDA/CPU PyTorch `grid_sample` + 5 Telea-inpainted depth layers.
-  - **Custom Depth Studio ([`CustomDepthStudioModal.tsx`](frontend/src/components/CustomDepthStudioModal.tsx)):** Blender-inspired **Three.js** 3D viewport with camera keyframing (`locX/Y/Z`, `rotX/Y/Z`, `fov` mm, cosine easing) and 4 instant path templates.
-- **Creator Template Library ([`TemplateLibraryModal.tsx`](frontend/src/components/TemplateLibraryModal.tsx)):** 8 ready-made templates with live **Demo** previews and non-destructive **Use** insertion.
-- **Library & Batch Export Queue:** Persist all clips, switch A/B titles inline, rename & download cleanly via [`DownloadModal.tsx`](frontend/src/components/DownloadModal.tsx), or batch re-render multiple Library clips sequentially.
-
-### 4. Standalone A–Z Creator Tools Hub ([`ToolsHubPage.tsx`](frontend/src/components/ToolsHubPage.tsx))
-Accessible directly inside the app via **Tools session**:
-
-1. **Dark Obsidian ShortLoom Thumbnail Studio ([`ThumbnailStudioTool.tsx`](frontend/src/components/ThumbnailStudioTool.tsx)):**
-   - Opens fullscreen in-tab with zero outer scrollbars and 10 integrated studio views in an electric-blue obsidian UI:
-     - **Canvas & Size:** Quick Templates (`Keep photo` preservation), platform presets (`YouTube 1280×720`, `Shorts/Reels 1080×1920`, `Podcast 1400×1400`, `Twitter/X 1600×900`), custom locked dimensions, transparent toggle, Rule-of-Thirds grid, YouTube `08:42` safe-area overlay, center snapping, and pixel rulers.
-     - **Text Overlay:** Visual A–Z font library (`Anton`, `Bebas Neue`, `Inter Bold`, `Montserrat Black`, `Oswald`, `Plus Jakarta Sans`, `Impact`, `Audiowide`, `Saira Stencil One`), 2×2 text style presets, letter spacing, line height, transforms, **Curved Arc Text**, multi-stop text gradients, 3D extrusion, outer glow, stroke, and drop shadow controls.
-     - **Image & Media + Background Editor:** Interactive drag/8-handle resize/rotate bounding boxes, `Uploads | Stock | Studio Gen`, shape masks (`circle`, `square`, `triangle`, `star`, `rounded`), multi-stop gradient builder, procedural dark studio textures (`bokeh`, `grid`, `grunge`, `noise`), OpenCV `HDR`, `Super Sharp`, `Denoise`, `2x/4x Scale`, and Object Erase inpainting.
-     - **Elements, Effects & Layers:** Searchable shapes (`hexagon`, `curved_arrow`, badges `NEW`, `VS`, `2026`, `TOP 5`, `100%`, `FREE`), 2×3 LUT/FX presets, Blend Modes, layer grouping (`Group: Headline Block`), visibility/lock switches.
-     - **Local Smart Optimizer + Export Modal ([`ThumbnailExportModal.tsx`](frontend/src/components/ThumbnailExportModal.tsx)):** Real-time **CTR & Readability Score** gauge, Desktop/Mobile/Dark Mode feed previews, **PNG / JPG / WEBP / PDF** export ([`pdfExport.ts`](frontend/src/utils/pdfExport.ts)), clipboard PNG copy, and live YouTube **< 2 MB** byte-size validation.
-2. **Background Remover ([`BackgroundRemoverTool.tsx`](frontend/src/components/BackgroundRemoverTool.tsx)):**
-   - Offline **Hybrid Depth Matte + GrabCut** or **Chroma Key**, Undo/Redo brush refinement (Keep/Remove strokes), transparent PNG output, or solid/blur backdrop replacement + sticker border stroke.
-3. **Voice Changer & Offline TTS Templates ([`VoiceTemplateTool.tsx`](frontend/src/components/VoiceTemplateTool.tsx)):**
-   - Zero cloud AI: upload audio **or** record live via browser mic **or** type script for offline Windows SAPI5 TTS, then transform into **7 creator voice templates** (`Podcast Deep`, `Trailer Epic`, `Bright Narrator`, `Studio Clean`, `Crisp Documentary`, `Fast Energetic`, `Warm Chill`) with direct drop onto Studio audio or Main Track replacement.
-
----
-
-## AI Models, Offline CV & Scraping Stack
-
-- **Gemini + Gemma Cascade (`GEMINI_API_KEY`):**
-  - Default **`auto`** cascade: `gemini-3.5-flash-lite` (`15 RPM | 500 RPD`) → `gemini-3.1-flash-lite` (`15 RPM | 500 RPD`) → `gemma-4-31b-it` (`30 RPM | 14.4K RPD`) → `gemma-4-26b-a4b-it` (`30 RPM | 14.4K RPD`) → `gemini-2.5-flash-lite` (`10 RPM | 20 RPD`), plus optional `gemini-3-flash-preview` (`5 RPM | 20 RPD`) and offline/HF fallbacks.
-- **Apify Live Trends & Reference Matching (`APIFY_API_TOKEN`):**
-  - Scrapes live YouTube Shorts (`streamers~youtube-scraper`), TikTok (`clockworks~tiktok-hashtag-scraper`), and Instagram Reels (`apify~instagram-hashtag-scraper`) cached in SQLite (`trend_cache` — 6h niche / 12h reference) with `yt_dlp` & Google Autocomplete fallbacks.
-- **Local Vision, Audio & Depth Engines:**
-  - `Depth-Anything-V2` (`Base` / `Small` local HF cache, CUDA/CPU) + OpenCV structural fallback
-  - `Vosk` (`vosk-model-small-en-us-0.15`), `spaCy` (`en_core_web_sm`), `PySceneDetect`, `face_recognition`, `OpenCV` (`Telea` inpaint, `Haar`, `PyrLK`), `PyTorch`, `MoviePy`, and `FFmpeg`.
-
----
-
-## Backend REST API Summary
-
-- **Auth & Plans:** `/register`, `/login`, `/demo-login`, `/refresh-token`, `/forgot-password`, `/reset-password`, `/auth/me`, `/upgrade-plan`, `/health`
-- **Ingestion & Clips:** `/upload`, `/youtube-upload`, `/job-status/<job_id>`, `/my-clips`, `/clips/<clip_id>`, `/clips/<clip_id>/metadata`
-- **Studio NLE & Rendering:** `/clip-project/<filename>`, `/transcribe-clip`, `/render-clip`, `/upload-bg-music`, `/sfx-library`, `/upload-overlay`, `/create-freeze-frame`, `/detect-silences`, `/templates/<template_id>/asset`, `/brand-kits`
-- **Depth & 3D Frame:** `/estimate-depth-map`, `/estimate-depth-mask`, `/generate-3d-frame`
-- **Thumbnails, Cutouts & Voice Tools:** `/generate-thumbnail`, `/save-thumbnail-image`, `/remove-background`, `/inpaint-object`, `/enhance-image`, `/voice-templates`, `/voice-system-voices`, `/convert-voice`
-- **AI & Live Trends:** `/ai-models`, `/trends/live`, `/generate-metadata`
 
 ---
 
 ## Quick Start (Local Setup)
 
 ### 1. Environment Variables (`backend/.env`)
-Create `backend/.env` with your keys (never commit this file):
+Copy [`backend/.env.production.example`](backend/.env.production.example) or create `backend/.env` with your local values (never commit `.env` files):
+
 ```env
-GEMINI_API_KEY=your_google_ai_studio_key
-APIFY_API_TOKEN=your_apify_token
-JWT_SECRET_KEY=your_jwt_secret
-HUGGING_FACE_API_KEY=optional_fallback_key
+SECRET_KEY=replace_with_long_random_secret
+PRIVATE_WORKSPACE_PASSWORD_HASH=replace_with_werkzeug_hash_or_use_PRIVATE_WORKSPACE_PASSWORD
+ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+FLASK_DEBUG=false
+# Optional (only needed for Private Shorts AI Studio or optional cloud ASR override):
+GEMINI_API_KEY=
+APIFY_API_TOKEN=
 ```
 
 ### 2. Backend (`http://localhost:5000`)
-See [DEPLOYMENT.md](DEPLOYMENT.md) for Python virtualenv, `requirements.txt`, `en_core_web_sm`, and `vosk-model-small-en-us-0.15` setup, then run:
+Follow [DEPLOYMENT.md](DEPLOYMENT.md) / [EDITORSHALL_DEPLOYMENT.md](EDITORSHALL_DEPLOYMENT.md) for Python environment & FFmpeg setup, then run:
 ```powershell
 cd backend
 .\venv\Scripts\python.exe server.py
@@ -148,4 +110,4 @@ cd frontend
 npm install
 npm run dev
 ```
-Open **`http://localhost:5173`** in your browser (or use **Demo Login** for instant access).
+Open **`http://localhost:5173`** in your browser to create an account and launch the **AI Captions & Subtitle Generator**.

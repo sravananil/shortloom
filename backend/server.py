@@ -5,35 +5,45 @@ Detects faces, motion, and energy to create viral-ready short clips
 """
 
 import os
+import sys
 import math
 import cv2
 import numpy as np
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, g
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
-import face_recognition
 from moviepy.editor import VideoFileClip, ImageClip, CompositeVideoClip
 import tempfile
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+try:
+    from zoneinfo import ZoneInfo
+    IST_TZ = ZoneInfo("Asia/Kolkata")
+except Exception:
+    IST_TZ = timezone(timedelta(hours=5, minutes=30))
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from vosk import Model, KaldiRecognizer
 import wave
 import json
 import yt_dlp
 import uuid
 import re
-import random
-from collections import Counter
 from scenedetect import VideoManager, SceneManager
 from scenedetect.detectors import ContentDetector
 import spacy
 import sqlite3
 import subprocess
+import hmac
+import hashlib
 import secrets
+import csv
+import io
 from collections import Counter, defaultdict
 import imageio_ffmpeg
+from support_xlsx import build_support_xlsx_bytes, build_waitlist_xlsx_bytes
+from media_guard import MAX_CAPTION_DURATION_SEC, validate_uploaded_media_file
 
 from werkzeug.security import generate_password_hash, check_password_hash
 # JWT imports
@@ -44,6 +54,19 @@ from functools import wraps
 import requests
 from dotenv import load_dotenv
 from googletrans import Translator
+from captions_engine import (
+    SUPPORTED_CAPTION_LANGUAGES,
+    analyze_and_transcribe_audio,
+    burn_captions_video,
+    compute_export_dimensions,
+    normalize_cue_timings,
+    translate_cues,
+    transliterate_cues_phonetic,
+    write_captions_ass,
+    write_captions_srt,
+    write_captions_txt,
+    write_captions_vtt,
+)
 
 # --- Step 2: Load environment variables right after imports ---
 load_dotenv()
@@ -153,10 +176,221 @@ def _get_ffmpeg_location():
 # --- Step 3: Initialize the Flask App ---
 
 app = Flask(__name__)
-CORS(app, supports_credentials=True, expose_headers=["Authorization"])  # Enable CORS for frontend communication
+_raw_origins = (os.getenv("ALLOWED_ORIGINS") or "").strip()
+_cors_origins = (
+    [o.strip() for o in _raw_origins.split(",") if o.strip()]
+    if _raw_origins
+    else ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"]
+)
+CORS(
+    app,
+    origins=_cors_origins,
+    supports_credentials=True,
+    allow_headers=["Content-Type", "Authorization", "X-Private-Token", "Idempotency-Key"],
+    expose_headers=["Authorization"],
+)  # Enable CORS for frontend communication
 
 # Secret key for JWT (supports either SECRET_KEY or JWT_SECRET_KEY)
 app.config['SECRET_KEY'] = os.getenv('SECRET_KEY') or os.getenv('JWT_SECRET_KEY') or 'shortloom_dev_secret_change_in_prod'
+PRIVATE_WORKSPACE_PASSWORD_HASH = (os.getenv('PRIVATE_WORKSPACE_PASSWORD_HASH') or '').strip()
+PRIVATE_WORKSPACE_PASSWORD_ENV = (os.getenv('PRIVATE_WORKSPACE_PASSWORD') or '').strip()
+PRIVATE_SESSION_EXPIRY = 60 * 60 * 4  # 4 hours
+PRIVATE_COOKIE_NAME = 'eh_private_session'
+
+
+def _verify_private_workspace_password(candidate):
+    if not candidate:
+        return False
+    if PRIVATE_WORKSPACE_PASSWORD_HASH:
+        try:
+            return check_password_hash(PRIVATE_WORKSPACE_PASSWORD_HASH, candidate)
+        except Exception:
+            return False
+    if PRIVATE_WORKSPACE_PASSWORD_ENV:
+        return hmac.compare_digest(candidate.encode('utf-8'), PRIVATE_WORKSPACE_PASSWORD_ENV.encode('utf-8'))
+    return False
+
+
+def _is_private_workspace_authorized():
+    priv_token = (request.headers.get('X-Private-Token') or '').strip()
+    if not priv_token:
+        priv_token = (request.cookies.get(PRIVATE_COOKIE_NAME) or '').strip()
+    if not priv_token:
+        return False
+    try:
+        data = jwt.decode(priv_token, app.config['SECRET_KEY'], algorithms=["HS256"])
+        return bool(
+            data.get('token_type') == 'private_access'
+            and data.get('private_workspace') is True
+        )
+    except Exception:
+        return False
+
+
+def private_workspace_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not _is_private_workspace_authorized():
+            return jsonify({
+                'error': 'Private workspace authorization required. Restricted tools are not publicly accessible.',
+                'private_required': True,
+            }), 403
+        return f(*args, **kwargs)
+    return decorated
+
+
+ACCESS_COOKIE_NAME = 'eh_access_session'
+MEDIA_TOKEN_EXPIRY = 60 * 30  # 30 minutes
+
+
+def _resolve_authenticated_user(conn, email_raw: str, expected_user_id: str = None):
+    """Fetch authoritative user row from SQLite by email; returns sqlite3.Row or None."""
+    email_key = (email_raw or '').strip().lower()
+    if not email_key:
+        return None
+    row = conn.execute(
+        """
+        SELECT id, user_id, email, full_name, plan, clips_generated,
+               account_status, email_verified, email_verified_at,
+               created_at, last_login_at, last_activity_at,
+               COALESCE(token_version, 1) AS token_version
+        FROM users
+        WHERE LOWER(TRIM(email)) = ?
+        LIMIT 1
+        """,
+        (email_key,),
+    ).fetchone()
+    if not row:
+        return None
+    if expected_user_id and row['user_id'] and row['user_id'] != expected_user_id:
+        return None
+    return row
+
+
+def _attach_access_cookie(response, access_token: str):
+    """Attach HttpOnly access session cookie so authenticated HTML media elements can authorize same-site."""
+    is_https = bool(request.is_secure or os.getenv('COOKIE_SECURE', '').lower() == 'true')
+    response.set_cookie(
+        ACCESS_COOKIE_NAME,
+        access_token,
+        max_age=ACCESS_TOKEN_EXPIRY,
+        httponly=True,
+        samesite='None' if is_https else 'Lax',
+        secure=is_https,
+        path='/',
+    )
+    return response
+
+
+def _clear_access_cookie(response):
+    is_https = bool(request.is_secure or os.getenv('COOKIE_SECURE', '').lower() == 'true')
+    response.set_cookie(
+        ACCESS_COOKIE_NAME,
+        '',
+        max_age=0,
+        expires=0,
+        httponly=True,
+        samesite='None' if is_https else 'Lax',
+        secure=is_https,
+        path='/',
+    )
+    return response
+
+
+def _generate_media_token(email: str, user_id: str, filename: str, parent_jti: str = '', token_version: int = 1) -> str:
+    """Mint short-lived, single-asset, session-bound JWT for authenticated media playback/thumbnails."""
+    now_ts = datetime.now(timezone.utc).timestamp()
+    payload = {
+        'email': (email or '').strip().lower(),
+        'user_id': user_id or '',
+        'filename': filename,
+        'parent_jti': parent_jti or '',
+        'tv': int(token_version or 1),
+        'token_type': 'media_asset',
+        'jti': uuid.uuid4().hex,
+        'iat': now_ts,
+        'exp': now_ts + MEDIA_TOKEN_EXPIRY,
+    }
+    return jwt.encode(payload, app.config['SECRET_KEY'], algorithm="HS256")
+
+
+def _touch_user_activity(conn, email_key: str, current_last_activity: str = None, min_interval_sec: int = 0):
+    """Update users.last_activity_at cleanly using UTC ISO timestamps."""
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+    if min_interval_sec > 0 and current_last_activity:
+        try:
+            prev_dt = _parse_utc_timestamp(current_last_activity)
+            if (now_dt - prev_dt).total_seconds() < min_interval_sec:
+                return
+        except Exception:
+            pass
+    try:
+        conn.execute(
+            "UPDATE users SET last_activity_at = ? WHERE LOWER(TRIM(email)) = ?",
+            (now_iso, email_key),
+        )
+        conn.commit()
+    except Exception:
+        pass
+
+
+def _verify_request_token_and_user(conn, token: str, expected_filename: str = None):
+    """
+    Validate an access JWT or single-asset media_asset JWT against revoked_tokens,
+    user existence, token_version, and account suspension.
+    Returns (user_row, payload, error_tuple_or_None).
+    """
+    if not token:
+        return None, None, (jsonify({'error': 'Token is missing!'}), 401)
+    try:
+        data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=["HS256"])
+    except Exception:
+        return None, None, (jsonify({'error': 'Token is invalid!'}), 401)
+
+    tok_type = data.get('token_type')
+    if expected_filename is None:
+        if tok_type != 'access':
+            return None, None, (jsonify({'error': 'Invalid token type for API access!'}), 401)
+    else:
+        if tok_type not in ('access', 'media_asset'):
+            return None, None, (jsonify({'error': 'Invalid token type for media access!'}), 401)
+        if tok_type == 'media_asset' and data.get('filename') != expected_filename:
+            return None, None, (jsonify({'error': 'Media token is not valid for this file.', 'code': 'FORBIDDEN_ASSET'}), 403)
+
+    token_jti = (data.get('jti') or '').strip() or None
+    parent_jti = (data.get('parent_jti') or '').strip() or None
+    for check_jti in (token_jti, parent_jti):
+        if check_jti:
+            rev = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1", (check_jti,)).fetchone()
+            if rev:
+                return None, None, (jsonify({
+                    'error': 'Session has been logged out. Please sign in again.',
+                    'code': 'SESSION_REVOKED',
+                }), 401)
+
+    token_email = (data.get('email') or '').strip().lower()
+    token_uid = (data.get('user_id') or '').strip() or None
+    user_row = _resolve_authenticated_user(conn, token_email, expected_user_id=token_uid)
+    if not user_row:
+        return None, None, (jsonify({'error': 'Authenticated account no longer exists.'}), 401)
+
+    if data.get('tv') is not None and int(data.get('tv') or 1) != int(user_row['token_version'] or 1):
+        return None, None, (jsonify({
+            'error': 'Session invalidated after credential change. Please sign in again.',
+            'code': 'SESSION_REVOKED',
+        }), 401)
+
+    acct_status = (user_row['account_status'] or 'Active').strip()
+    if acct_status.lower() == 'suspended':
+        return None, None, (jsonify({
+            'error': 'Your account has been suspended. Please contact support.',
+            'code': 'ACCOUNT_SUSPENDED',
+        }), 403)
+
+    return user_row, data, None
+
+
 def token_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -164,15 +398,37 @@ def token_required(f):
         if 'Authorization' in request.headers:
             auth_header = request.headers['Authorization']
             if auth_header.startswith('Bearer '):
-                token = auth_header.split(' ')[1]
+                token = auth_header.split(' ', 1)[1].strip()
         if not token:
             return jsonify({'error': 'Token is missing!'}), 401
+
+        conn = None
         try:
-            data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=["HS256"])
-            current_user = data['email']
-        except Exception as e:
-            return jsonify({'error': 'Token is invalid!'}), 401
-        return f(current_user, *args, **kwargs)
+            conn = get_db_connection()
+            user_row, data, err = _verify_request_token_and_user(conn, token)
+            if err is not None:
+                return err
+
+            canonical_email = user_row['email']
+            g.current_user_id = user_row['user_id']
+            g.current_user_email = canonical_email
+            g.current_user_status = (user_row['account_status'] or 'Active').strip()
+            g.current_token_version = int(user_row['token_version'] or 1)
+            g.current_token_jti = (data.get('jti') or '').strip() or None
+            g.current_token_exp = data.get('exp')
+
+            is_poll = request.path.startswith('/job-status/')
+            _touch_user_activity(
+                conn,
+                canonical_email.lower(),
+                current_last_activity=user_row['last_activity_at'],
+                min_interval_sec=15 if is_poll else 0,
+            )
+        finally:
+            if conn:
+                conn.close()
+
+        return f(canonical_email, *args, **kwargs)
     return decorated
 
 # Configuration
@@ -181,9 +437,13 @@ STATIC_FOLDER = 'static/clips'
 MUSIC_FOLDER = 'static/music'
 SFX_FOLDER = 'static/sfx'
 OVERLAY_FOLDER = 'static/overlays'
-ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv', 'wmv', 'flv'}
+CAPTIONS_FOLDER = 'static/captions_tool'
+SUPPORT_FOLDER = 'static/support_attachments'
+ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv', 'wmv', 'flv', 'webm'}
 ALLOWED_AUDIO_EXTENSIONS = {'mp3', 'wav', 'm4a', 'aac', 'ogg'}
 ALLOWED_OVERLAY_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif', 'mp4', 'mov', 'webm'}
+ALLOWED_SUPPORT_ATTACHMENT_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif', 'pdf', 'txt', 'log', 'json', 'mp4', 'mov', 'webm'}
+MAX_SUPPORT_ATTACHMENT_BYTES = 15 * 1024 * 1024  # 15 MB
 MAX_CONTENT_LENGTH = 500 * 1024 * 1024  # 500MB max file size
 
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
@@ -195,6 +455,8 @@ os.makedirs(STATIC_FOLDER, exist_ok=True)
 os.makedirs(MUSIC_FOLDER, exist_ok=True)
 os.makedirs(SFX_FOLDER, exist_ok=True)
 os.makedirs(OVERLAY_FOLDER, exist_ok=True)
+os.makedirs(CAPTIONS_FOLDER, exist_ok=True)
+os.makedirs(SUPPORT_FOLDER, exist_ok=True)
 
 _SFX_CATALOG = [
     {"id": "whoosh", "name": "Fast Whoosh", "category": "Transition", "filename": "whoosh.wav", "duration": 0.55},
@@ -291,7 +553,10 @@ nlp = spacy.load("en_core_web_sm")
 
 # --- User Management & Library: SQLite Setup ---
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shortloom_users.db")
-PLAN_QUOTAS = {"free": 50, "pro": 1000}
+FREE_DAY_ODD_QUOTA = 3   # Day 1, Day 3, Day 5... (1-indexed)
+FREE_DAY_EVEN_QUOTA = 1  # Day 2, Day 4, Day 6...
+PRO_DAILY_QUOTA = 1000
+PLAN_QUOTAS = {"free": FREE_DAY_ODD_QUOTA, "pro": PRO_DAILY_QUOTA}
 
 
 def get_db_connection():
@@ -301,25 +566,197 @@ def get_db_connection():
     return conn
 
 
+def _is_pid_alive(pid) -> bool:
+    """Safely check if a process ID is currently alive on Windows or POSIX without sending signals."""
+    try:
+        pid_int = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid_int)
+            if not h:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                ok = k32.GetExitCodeProcess(h, ctypes.byref(exit_code))
+                return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _recover_interrupted_jobs_and_locks(conn, now_ts: float, now_iso: str, orphan_age_sec: int = 300) -> int:
+    """
+    Recover any 'queued' or 'processing' jobs whose worker PID has died (e.g. backend restart)
+    or whose heartbeat is stale, releasing their quota reservations exactly once.
+    """
+    my_pid = os.getpid()
+    for ul in conn.execute("SELECT user_email, worker_pid, heartbeat_at, expires_at FROM upload_locks").fetchall():
+        wpid = int(ul['worker_pid'] or 0)
+        if (
+            float(ul['expires_at'] or 0) < now_ts
+            or wpid == my_pid
+            or (wpid > 0 and not _is_pid_alive(wpid))
+            or (float(ul['heartbeat_at'] or 0) > 0 and float(ul['heartbeat_at']) < now_ts - 150)
+        ):
+            conn.execute("DELETE FROM upload_locks WHERE user_email = ?", (ul['user_email'],))
+
+    recovered = 0
+    rows = conn.execute(
+        "SELECT job_id, worker_pid, heartbeat_at FROM video_jobs WHERE status IN ('queued', 'processing')"
+    ).fetchall()
+    for row in rows:
+        wpid = int(row['worker_pid'] or 0)
+        hb = float(row['heartbeat_at'] or 0)
+        dead_worker = (wpid == 0) or (wpid == my_pid) or (not _is_pid_alive(wpid))
+        stale_hb = hb > 0 and hb < (now_ts - orphan_age_sec)
+        if dead_worker or stale_hb:
+            jid = row['job_id']
+            upd = conn.execute(
+                """
+                UPDATE video_jobs
+                SET status = 'failed',
+                    stage = 'failed',
+                    stage_label = 'Interrupted by server restart',
+                    error_message = COALESCE(error_message, 'Interrupted by server restart'),
+                    completed_at = ?
+                WHERE job_id = ? AND status IN ('queued', 'processing')
+                """,
+                (now_iso, jid),
+            )
+            if upd.rowcount > 0:
+                conn.execute(
+                    "UPDATE quota_reservations SET status = 'released', updated_at = ? WHERE job_id = ? AND status = 'reserved'",
+                    (now_iso, jid),
+                )
+                recovered += 1
+    return recovered
+
+
 def init_db():
     conn = get_db_connection()
     try:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
         c = conn.cursor()
         c.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT UNIQUE,
                 email TEXT UNIQUE NOT NULL,
+                full_name TEXT DEFAULT '',
                 password_hash TEXT NOT NULL,
                 plan TEXT DEFAULT 'free',
                 clips_generated INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                account_status TEXT DEFAULT 'Active',
+                email_verified INTEGER DEFAULT 0,
+                email_verified_at TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_login_at TEXT,
+                last_activity_at TEXT
             )
         """)
         existing_cols = {row[1] for row in c.execute("PRAGMA table_info(users)").fetchall()}
+        if "user_id" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN user_id TEXT")
+        if "full_name" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN full_name TEXT DEFAULT ''")
         if "plan" not in existing_cols:
             c.execute("ALTER TABLE users ADD COLUMN plan TEXT DEFAULT 'free'")
         if "clips_generated" not in existing_cols:
             c.execute("ALTER TABLE users ADD COLUMN clips_generated INTEGER DEFAULT 0")
+        if "account_status" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN account_status TEXT DEFAULT 'Active'")
+        if "email_verified" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0")
+        if "email_verified_at" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT")
+        if "last_login_at" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT")
+        if "last_activity_at" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN last_activity_at TEXT")
+        if "token_version" not in existing_cols:
+            c.execute("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1")
+
+        # Non-destructive backfill for existing accounts (preserve id, email, password_hash, created_at, plan, clips_generated)
+        missing_uid_rows = c.execute(
+            "SELECT id FROM users WHERE user_id IS NULL OR TRIM(user_id) = ''"
+        ).fetchall()
+        for urow in missing_uid_rows:
+            c.execute(
+                "UPDATE users SET user_id = ? WHERE id = ?",
+                (f"usr_{uuid.uuid4().hex[:12]}", urow['id']),
+            )
+        c.execute(
+            "UPDATE users SET account_status = 'Active' WHERE account_status IS NULL OR TRIM(account_status) = ''"
+        )
+        c.execute(
+            "UPDATE users SET email_verified = 0 WHERE email_verified IS NULL"
+        )
+        c.execute(
+            "UPDATE users SET token_version = 1 WHERE token_version IS NULL OR token_version < 1"
+        )
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_user_id ON users(user_id)")
+        try:
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(TRIM(email)))")
+        except sqlite3.IntegrityError:
+            pass
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS revoked_tokens (
+                jti TEXT PRIMARY KEY,
+                user_email TEXT,
+                token_type TEXT,
+                expires_at REAL NOT NULL,
+                revoked_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(expires_at)")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS email_verifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_email TEXT NOT NULL,
+                code_hash TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                verified INTEGER DEFAULT 0,
+                failed_attempts INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        ev_cols = {row[1] for row in c.execute("PRAGMA table_info(email_verifications)").fetchall()}
+        if "failed_attempts" not in ev_cols:
+            c.execute("ALTER TABLE email_verifications ADD COLUMN failed_attempts INTEGER DEFAULT 0")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_email_verif_user ON email_verifications(user_email, verified)")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS captions_assets (
+                filename TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                user_email TEXT NOT NULL,
+                file_size INTEGER DEFAULT 0,
+                duration REAL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_captions_assets_user ON captions_assets(user_email)")
 
         c.execute("""
             CREATE TABLE IF NOT EXISTS clips (
@@ -378,16 +815,570 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 email TEXT NOT NULL,
                 code TEXT NOT NULL,
+                code_hash TEXT DEFAULT '',
                 expires_at REAL NOT NULL,
-                used INTEGER DEFAULT 0
+                used INTEGER DEFAULT 0,
+                failed_attempts INTEGER DEFAULT 0
             )
         """)
+        pr_cols = {row[1] for row in c.execute("PRAGMA table_info(password_resets)").fetchall()}
+        if "code_hash" not in pr_cols:
+            c.execute("ALTER TABLE password_resets ADD COLUMN code_hash TEXT DEFAULT ''")
+        if "failed_attempts" not in pr_cols:
+            c.execute("ALTER TABLE password_resets ADD COLUMN failed_attempts INTEGER DEFAULT 0")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pro_waitlist (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                waitlist_id TEXT UNIQUE NOT NULL,
+                user_id TEXT,
+                email TEXT NOT NULL,
+                name TEXT DEFAULT '',
+                requested_features TEXT DEFAULT '[]',
+                feature_notes TEXT DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'account_modal',
+                consent_given INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'Waiting',
+                admin_notes TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_pro_waitlist_email_unique ON pro_waitlist(LOWER(TRIM(email)))")
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pro_waitlist_user_id_unique ON pro_waitlist(user_id) WHERE user_id IS NOT NULL AND TRIM(user_id) != ''"
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pro_waitlist_status ON pro_waitlist(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pro_waitlist_created ON pro_waitlist(created_at)")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id TEXT UNIQUE NOT NULL,
+                user_email TEXT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                category TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                message TEXT NOT NULL,
+                rating INTEGER,
+                attachment_path TEXT,
+                status TEXT NOT NULL DEFAULT 'New',
+                internal_notes TEXT DEFAULT '',
+                consent_given INTEGER NOT NULL DEFAULT 1,
+                dedup_hash TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_tid ON support_tickets(ticket_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_cat ON support_tickets(category)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_created ON support_tickets(created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_dedup ON support_tickets(dedup_hash, created_at)")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS platform_ratings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                feedback_id TEXT UNIQUE NOT NULL,
+                user_email TEXT,
+                name TEXT,
+                email TEXT,
+                rating INTEGER NOT NULL,
+                feedback_text TEXT DEFAULT '',
+                source TEXT DEFAULT 'support_center',
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_platform_ratings_created ON platform_ratings(created_at)")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS upload_locks (
+                user_email TEXT PRIMARY KEY,
+                lock_id TEXT NOT NULL,
+                filename TEXT,
+                worker_pid INTEGER DEFAULT 0,
+                heartbeat_at REAL DEFAULT 0,
+                started_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+        """)
+        ul_cols = {row[1] for row in c.execute("PRAGMA table_info(upload_locks)").fetchall()}
+        if "worker_pid" not in ul_cols:
+            c.execute("ALTER TABLE upload_locks ADD COLUMN worker_pid INTEGER DEFAULT 0")
+        if "heartbeat_at" not in ul_cols:
+            c.execute("ALTER TABLE upload_locks ADD COLUMN heartbeat_at REAL DEFAULT 0")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS video_jobs (
+                job_id TEXT PRIMARY KEY,
+                user_email TEXT NOT NULL,
+                source_filename TEXT,
+                video_duration REAL DEFAULT 0,
+                file_size INTEGER DEFAULT 0,
+                status TEXT NOT NULL,
+                progress INTEGER DEFAULT 0,
+                stage TEXT DEFAULT '',
+                stage_label TEXT DEFAULT '',
+                error_message TEXT,
+                idempotency_key TEXT,
+                worker_pid INTEGER DEFAULT 0,
+                heartbeat_at REAL DEFAULT 0,
+                result_json TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                processing_duration_sec REAL
+            )
+        """)
+        vj_cols = {row[1] for row in c.execute("PRAGMA table_info(video_jobs)").fetchall()}
+        if "user_id" not in vj_cols:
+            c.execute("ALTER TABLE video_jobs ADD COLUMN user_id TEXT DEFAULT ''")
+        if "idempotency_key" not in vj_cols:
+            c.execute("ALTER TABLE video_jobs ADD COLUMN idempotency_key TEXT")
+        if "worker_pid" not in vj_cols:
+            c.execute("ALTER TABLE video_jobs ADD COLUMN worker_pid INTEGER DEFAULT 0")
+        if "heartbeat_at" not in vj_cols:
+            c.execute("ALTER TABLE video_jobs ADD COLUMN heartbeat_at REAL DEFAULT 0")
+        if "result_json" not in vj_cols:
+            c.execute("ALTER TABLE video_jobs ADD COLUMN result_json TEXT")
+
+        c.execute("CREATE INDEX IF NOT EXISTS idx_video_jobs_user_status ON video_jobs(user_email, status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_video_jobs_user_id ON video_jobs(user_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_video_jobs_created ON video_jobs(created_at)")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS quota_reservations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reservation_id TEXT UNIQUE NOT NULL,
+                job_id TEXT UNIQUE NOT NULL,
+                user_email TEXT NOT NULL,
+                quota_date_ist TEXT NOT NULL,
+                idempotency_key TEXT,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_quota_res_user_date ON quota_reservations(user_email, quota_date_ist, status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_quota_res_idem ON quota_reservations(user_email, quota_date_ist, idempotency_key)")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                value_type TEXT NOT NULL DEFAULT 'string',
+                description TEXT DEFAULT '',
+                updated_at TEXT NOT NULL,
+                updated_by TEXT DEFAULT ''
+            )
+        """)
+        default_settings_now = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        for s_key, s_val, s_type, s_desc in (
+            ('max_upload_duration_sec', str(int(MAX_CAPTION_DURATION_SEC)), 'number', 'Maximum allowed video duration in seconds (Locked launch policy: 90s)'),
+            ('free_day_odd_quota', str(FREE_DAY_ODD_QUOTA), 'number', 'Free tier daily generation quota on Day 1, 3, 5... IST (Locked launch policy: 3)'),
+            ('free_day_even_quota', str(FREE_DAY_EVEN_QUOTA), 'number', 'Free tier daily generation quota on Day 2, 4, 6... IST (Locked launch policy: 1)'),
+            ('allow_cloud_asr', 'false', 'boolean', 'Allow optional cloud ASR audio fallback (false = zero-API-cost local Whisper)'),
+            ('waitlist_enabled', 'true', 'boolean', 'Allow new Pro waitlist registrations'),
+            ('support_enabled', 'true', 'boolean', 'Allow Support Center ticket and rating submissions'),
+            ('job_timeout_sec', '600', 'number', 'Maximum execution timeout in seconds for background caption jobs (60-1800)'),
+        ):
+            c.execute(
+                """
+                INSERT OR IGNORE INTO app_settings (setting_key, setting_value, value_type, description, updated_at, updated_by)
+                VALUES (?, ?, ?, ?, ?, 'system')
+                """,
+                (s_key, s_val, s_type, s_desc, default_settings_now),
+            )
+
+        # Multi-process & restart-safe recovery using PID liveness + heartbeat staleness
+        now_ts = time.time()
+        now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        _recover_interrupted_jobs_and_locks(conn, now_ts, now_iso, orphan_age_sec=300)
         conn.commit()
     finally:
         conn.close()
 
 # Always initialize DB at startup
 init_db()
+
+
+@app.errorhandler(413)
+def handle_request_entity_too_large(e):
+    return jsonify({'error': f'Uploaded file exceeds maximum allowed size ({MAX_CONTENT_LENGTH // (1024 * 1024)} MB).'}), 413
+
+
+def _acquire_upload_lock(user_email: str, filename: str, ttl_sec: int = 120):
+    """Atomically reserve one active upload lock per account; returns lock_id or None."""
+    email_key = (user_email or '').strip().lower()
+    if not email_key:
+        return None
+    lock_id = uuid.uuid4().hex
+    now = time.time()
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM upload_locks WHERE expires_at < ?", (now,))
+        existing = conn.execute("SELECT lock_id FROM upload_locks WHERE user_email = ?", (email_key,)).fetchone()
+        if existing:
+            conn.rollback()
+            return None
+        conn.execute(
+            """
+            INSERT INTO upload_locks (user_email, lock_id, filename, worker_pid, heartbeat_at, started_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (email_key, lock_id, (filename or '')[:200], os.getpid(), now, now, now + ttl_sec),
+        )
+        conn.commit()
+        return lock_id
+    except sqlite3.OperationalError:
+        if conn:
+            conn.rollback()
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def _start_upload_lock_heartbeat(user_email: str, lock_id: str, ttl_sec: int = 120, interval_sec: int = 25):
+    """Keep active upload lock alive during long slow uploads without dropping ownership."""
+    stop_event = threading.Event()
+    email_key = (user_email or '').strip().lower()
+
+    def _beat():
+        while not stop_event.wait(interval_sec):
+            conn = None
+            try:
+                now = time.time()
+                conn = get_db_connection()
+                conn.execute(
+                    "UPDATE upload_locks SET heartbeat_at = ?, expires_at = ? WHERE user_email = ? AND lock_id = ?",
+                    (now, now + ttl_sec, email_key, lock_id),
+                )
+                conn.commit()
+            except Exception:
+                pass
+            finally:
+                if conn:
+                    conn.close()
+
+    threading.Thread(target=_beat, daemon=True).start()
+    return stop_event
+
+
+def _release_upload_lock(user_email: str, lock_id: str):
+    if not user_email or not lock_id:
+        return
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("DELETE FROM upload_locks WHERE user_email = ? AND lock_id = ?", (user_email.strip().lower(), lock_id))
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        if conn:
+            conn.close()
+
+
+def _parse_utc_timestamp(raw_ts) -> datetime:
+    if isinstance(raw_ts, datetime):
+        return raw_ts.replace(tzinfo=timezone.utc) if raw_ts.tzinfo is None else raw_ts.astimezone(timezone.utc)
+    s = str(raw_ts or '').strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except Exception:
+        return datetime.now(timezone.utc)
+
+
+def _compute_user_daily_quota(conn, user_email: str, now_utc: datetime = None) -> dict:
+    """
+    Compute exact Asia/Kolkata alternating daily quota anchored to account creation date:
+    Day 1 (created day) = 3, Day 2 = 1, Day 3 = 3, Day 4 = 1, ...
+    """
+    email_key = (user_email or '').strip().lower()
+    now_ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_ist = now_ref.astimezone(IST_TZ)
+    today_ist = now_ist.date()
+
+    row = conn.execute(
+        "SELECT plan, clips_generated, created_at FROM users WHERE LOWER(email) = ?",
+        (email_key,),
+    ).fetchone()
+
+    plan = (row["plan"] or "free").lower() if row else "free"
+    total_lifetime = int(row["clips_generated"] or 0) if row else 0
+    created_utc = _parse_utc_timestamp(row["created_at"] if row else now_ref)
+    created_ist_date = created_utc.astimezone(IST_TZ).date()
+
+    day_index = max(0, (today_ist - created_ist_date).days)
+    day_number = day_index + 1
+
+    if plan == "pro":
+        daily_limit = PRO_DAILY_QUOTA
+    else:
+        daily_limit = FREE_DAY_ODD_QUOTA if (day_index % 2 == 0) else FREE_DAY_EVEN_QUOTA
+
+    today_str = today_ist.isoformat()
+    counts = conn.execute(
+        """
+        SELECT
+            SUM(CASE WHEN status = 'consumed' THEN 1 ELSE 0 END) AS consumed_cnt,
+            SUM(CASE WHEN status = 'reserved' THEN 1 ELSE 0 END) AS reserved_cnt
+        FROM quota_reservations
+        WHERE LOWER(user_email) = ? AND quota_date_ist = ?
+        """,
+        (email_key, today_str),
+    ).fetchone()
+
+    daily_consumed = int((counts["consumed_cnt"] if counts else 0) or 0)
+    daily_reserved = int((counts["reserved_cnt"] if counts else 0) or 0)
+    daily_used = daily_consumed + daily_reserved
+    daily_remaining = max(0, daily_limit - daily_used)
+
+    next_reset_dt = datetime.combine(today_ist + timedelta(days=1), datetime.min.time(), tzinfo=IST_TZ)
+    return {
+        "email": email_key,
+        "plan": plan,
+        "day_number": day_number,
+        "day_index": day_index,
+        "quota_date_ist": today_str,
+        "created_date_ist": created_ist_date.isoformat(),
+        "daily_limit": daily_limit,
+        "daily_consumed": daily_consumed,
+        "daily_reserved": daily_reserved,
+        "daily_used": daily_used,
+        "daily_remaining": daily_remaining,
+        "next_reset_ist": next_reset_dt.isoformat(),
+        "clips_generated": total_lifetime,
+        "quota_limit": daily_limit,
+        "allowed": daily_remaining > 0,
+    }
+
+
+def _reserve_generation_slot(
+    job_id: str,
+    user_email: str,
+    source_filename: str,
+    video_duration: float,
+    file_size: int,
+    idempotency_key: str = None,
+    now_utc: datetime = None,
+):
+    """
+    Atomically check idempotency, active-job concurrency lock, and alternating IST daily quota,
+    creating both `video_jobs` and `quota_reservations` ('reserved') in one SQLite transaction.
+    Returns (outcome, payload, message):
+      outcome in {'reserved', 'idempotent_replay', 'concurrent_conflict', 'quota_exceeded', 'error'}
+    """
+    email_key = (user_email or '').strip().lower()
+    now_ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_iso = now_ref.strftime('%Y-%m-%dT%H:%M:%SZ')
+    today_ist_str = now_ref.astimezone(IST_TZ).date().isoformat()
+    idem = (idempotency_key or '').strip()[:128] or None
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("BEGIN IMMEDIATE")
+
+        if idem:
+            existing = conn.execute(
+                """
+                SELECT vj.job_id, vj.status, vj.progress, vj.stage, vj.stage_label, vj.result_json, qr.status AS res_status
+                FROM quota_reservations qr
+                JOIN video_jobs vj ON vj.job_id = qr.job_id
+                WHERE LOWER(qr.user_email) = ?
+                  AND qr.quota_date_ist = ?
+                  AND qr.idempotency_key = ?
+                  AND vj.status IN ('queued', 'processing', 'completed')
+                ORDER BY qr.id DESC
+                LIMIT 1
+                """,
+                (email_key, today_ist_str, idem),
+            ).fetchone()
+            if existing:
+                conn.rollback()
+                payload = {
+                    "job_id": existing["job_id"],
+                    "status": existing["status"],
+                    "progress": existing["progress"],
+                    "stage": existing["stage"],
+                    "stage_label": existing["stage_label"],
+                    "idempotent_replay": True,
+                }
+                if existing["result_json"]:
+                    try:
+                        payload["result"] = json.loads(existing["result_json"])
+                    except Exception:
+                        pass
+                return "idempotent_replay", payload, None
+
+        active = conn.execute(
+            "SELECT job_id FROM video_jobs WHERE LOWER(user_email) = ? AND status IN ('queued', 'processing') LIMIT 1",
+            (email_key,),
+        ).fetchone()
+        if active:
+            conn.rollback()
+            return (
+                "concurrent_conflict",
+                None,
+                "Your previous video is still being processed. Please wait until it finishes before starting another generation.",
+            )
+
+        quota_info = _compute_user_daily_quota(conn, email_key, now_utc=now_ref)
+        if quota_info["daily_remaining"] <= 0:
+            conn.rollback()
+            return (
+                "quota_exceeded",
+                quota_info,
+                f"Daily generation limit reached ({quota_info['daily_used']}/{quota_info['daily_limit']} used today). Your quota resets at 12:00 AM IST.",
+            )
+
+        uid_row = conn.execute("SELECT user_id FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1", (email_key,)).fetchone()
+        job_user_id = (uid_row['user_id'] if uid_row and uid_row['user_id'] else '')
+        res_id = f"res_{uuid.uuid4().hex[:16]}"
+        conn.execute(
+            """
+            INSERT INTO video_jobs (
+                job_id, user_id, user_email, source_filename, video_duration, file_size,
+                status, progress, stage, stage_label, idempotency_key, worker_pid, heartbeat_at, created_at, started_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 4, 'queued', 'Queued for caption worker...', ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                job_user_id,
+                email_key,
+                (source_filename or '')[:240],
+                float(video_duration or 0.0),
+                int(file_size or 0),
+                idem,
+                os.getpid(),
+                time.time(),
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO quota_reservations (
+                reservation_id, job_id, user_email, quota_date_ist, idempotency_key, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'reserved', ?, ?)
+            """,
+            (res_id, job_id, email_key, today_ist_str, idem, now_iso, now_iso),
+        )
+        conn.commit()
+        return "reserved", quota_info, None
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        return "error", None, str(exc)
+    finally:
+        if conn:
+            conn.close()
+
+
+def _heartbeat_video_job_db(job_id: str, progress: int, stage: str, stage_label: str):
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute(
+            "UPDATE video_jobs SET status = 'processing', progress = ?, stage = ?, stage_label = ?, heartbeat_at = ? WHERE job_id = ? AND status IN ('queued', 'processing')",
+            (int(progress), stage, stage_label, time.time(), job_id),
+        )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        if conn:
+            conn.close()
+
+
+def _finalize_video_job_and_quota(
+    job_id: str,
+    status: str,
+    progress: int = 100,
+    stage: str = '',
+    stage_label: str = '',
+    error_message: str = None,
+    processing_duration_sec: float = None,
+    result_payload: dict = None,
+) -> bool:
+    """Atomically finalize job status and consume or release its quota reservation."""
+    now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    res_json_str = None
+    if result_payload is not None:
+        try:
+            res_json_str = json.dumps(result_payload, ensure_ascii=False)
+        except Exception:
+            res_json_str = None
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT user_email, status FROM video_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if not row:
+            conn.rollback()
+            return False
+        # Terminal states are strictly immutable: a late/timed-out/cancelled worker cannot overwrite completed, failed, or cancelled
+        if row["status"] in ("completed", "failed", "cancelled"):
+            conn.rollback()
+            return False
+
+        upd_job = conn.execute(
+            """
+            UPDATE video_jobs
+            SET status = ?, progress = ?, stage = ?, stage_label = ?,
+                error_message = ?,
+                result_json = COALESCE(?, result_json),
+                completed_at = CASE WHEN ? IN ('completed', 'failed', 'cancelled') THEN ? ELSE completed_at END,
+                processing_duration_sec = COALESCE(?, processing_duration_sec),
+                heartbeat_at = ?
+            WHERE job_id = ? AND status IN ('queued', 'processing')
+            """,
+            (status, int(progress), stage, stage_label, error_message, res_json_str, status, now_iso, processing_duration_sec, time.time(), job_id),
+        )
+        if upd_job.rowcount == 0:
+            conn.rollback()
+            return False
+
+        if status == 'completed':
+            cur_upd = conn.execute(
+                "UPDATE quota_reservations SET status = 'consumed', updated_at = ? WHERE job_id = ? AND status = 'reserved'",
+                (now_iso, job_id),
+            )
+            if cur_upd.rowcount > 0:
+                conn.execute(
+                    "UPDATE users SET clips_generated = COALESCE(clips_generated, 0) + 1 WHERE LOWER(email) = ?",
+                    ((row["user_email"] or "").lower(),),
+                )
+        elif status in ('failed', 'cancelled'):
+            conn.execute(
+                "UPDATE quota_reservations SET status = 'released', updated_at = ? WHERE job_id = ? AND status = 'reserved'",
+                (now_iso, job_id),
+            )
+
+        conn.commit()
+        return True
+    except Exception:
+        if conn:
+            conn.rollback()
+        return False
+    finally:
+        if conn:
+            conn.close()
 
 
 def _build_clip_ai_meta_payload(clip):
@@ -462,17 +1453,8 @@ def _check_user_quota(user_email):
     conn = None
     try:
         conn = get_db_connection()
-        c = conn.cursor()
-        row = c.execute(
-            "SELECT plan, clips_generated FROM users WHERE LOWER(email) = ?",
-            (user_email.lower(),),
-        ).fetchone()
-        if not row:
-            return True, "free", 0, PLAN_QUOTAS["free"]
-        plan = (row["plan"] or "free").lower()
-        used = int(row["clips_generated"] or 0)
-        limit = PLAN_QUOTAS.get(plan, PLAN_QUOTAS["free"])
-        return used < limit, plan, used, limit
+        q = _compute_user_daily_quota(conn, user_email)
+        return q["allowed"], q["plan"], q["daily_used"], q["daily_limit"]
     finally:
         if conn:
             conn.close()
@@ -932,6 +1914,96 @@ def _call_gemini_generate(prompt, model_id='auto'):
             print(f"⚠️ Gemini model {mid} returned unparseable output, trying next...")
         except Exception as e:
             print(f"⚠️ Gemini model {mid} failed ({e}), trying next..." if idx < len(chain) - 1 else f"⚠️ Gemini cascade exhausted ({e})")
+    return None, None
+
+
+def _call_gemini_json_raw(prompt, model_id='auto', temperature=0.15, max_output_tokens=4096):
+    """Generic Gemini/Gemma JSON helper for structured tasks like phonetic transliteration & translation."""
+    if not GEMINI_API_KEY:
+        return None, None
+    chain = _resolve_gemini_model_chain(model_id)
+    for idx, mid in enumerate(chain):
+        is_gemini = mid.startswith("gemini-")
+        timeout_sec = 30 if is_gemini else 45
+        gen_cfg = {
+            "temperature": temperature,
+            "maxOutputTokens": max_output_tokens,
+        }
+        if is_gemini:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent?key={GEMINI_API_KEY}"
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        try:
+            resp = requests.post(url, json=payload, timeout=timeout_sec)
+            if resp.status_code in (429, 503, 500, 404):
+                continue
+            resp.raise_for_status()
+            text = _extract_gemini_response_text(resp.json())
+            if not text:
+                continue
+            cleaned = text.strip()
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+            m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if m:
+                cleaned = m.group(0)
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                return parsed, mid
+        except Exception as e:
+            if idx == len(chain) - 1:
+                print(f"⚠️ Gemini raw JSON cascade exhausted ({e})")
+    return None, None
+
+
+def _call_gemini_audio_json(audio_bytes, mime_type, prompt, model_id='auto'):
+    """Call Gemini multimodal audio models (excluding text-only Gemma) with inline audio bytes."""
+    if not GEMINI_API_KEY:
+        return None, None
+    import base64
+    b64_data = base64.b64encode(audio_bytes).decode('ascii')
+    chain = [m for m in _resolve_gemini_model_chain(model_id) if m.startswith("gemini-")]
+    if not chain:
+        chain = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"]
+    for idx, mid in enumerate(chain):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent?key={GEMINI_API_KEY}"
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": mime_type, "data": b64_data}},
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 8192,
+                "responseMimeType": "application/json",
+            },
+        }
+        try:
+            resp = requests.post(url, json=payload, timeout=60)
+            if resp.status_code in (429, 503, 500, 404):
+                continue
+            resp.raise_for_status()
+            text = _extract_gemini_response_text(resp.json())
+            if not text:
+                continue
+            cleaned = text.strip()
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+            m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if m:
+                cleaned = m.group(0)
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                return parsed, mid
+        except Exception as e:
+            if idx == len(chain) - 1:
+                print(f"⚠️ Gemini audio cascade exhausted ({e})")
     return None, None
 
 
@@ -1405,16 +2477,26 @@ def add_watermark(input_path, output_path, logo_path="shortloom_watermark.png", 
 
 
 def extract_audio(video_path, audio_path):
-    """Extract 16kHz mono 16-bit PCM WAV audio for Vosk speech recognition."""
+    """Extract 16kHz mono 16-bit PCM WAV audio pinned to container t=0.000s for exact AV sync."""
     ffmpeg_exe = _get_ffmpeg_location() or "ffmpeg"
     cmd = [
         ffmpeg_exe, "-y", "-i", video_path,
-        "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le", audio_path
+        "-vn", "-af", "aresample=async=1:first_pts=0",
+        "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le", audio_path
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
     if proc.returncode != 0 or not os.path.exists(audio_path):
         print(f"⚠️  Could not extract audio track: {proc.stderr[-300:] if proc.stderr else 'unknown error'}")
         open(audio_path, "wb").close()
+
+
+def _get_wav_duration(wav_path):
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            sr = wf.getframerate() or 16000
+            return round(wf.getnframes() / float(sr), 2)
+    except Exception:
+        return 0.0
 
 
 def _get_vosk_model(model_path="vosk-model-small-en-us-0.15"):
@@ -1587,18 +2669,30 @@ def _project_json_path(base_filename):
 
 
 def _get_video_info(video_path):
+    w, h, cv_dur = 1080, 1920, 0.0
     cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        return 1080, 1920, 0.0
+    if cap.isOpened():
+        try:
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1080
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1920
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+            cv_dur = round(frames / fps, 2) if fps > 0 and frames > 0 else 0.0
+        finally:
+            cap.release()
+
+    # Cross-check container duration via FFmpeg header to prevent VFR/WebM OpenCV drift
     try:
-        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1080
-        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1920
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-        duration = round(frames / fps, 2) if fps > 0 and frames > 0 else 0.0
-        return w, h, duration
-    finally:
-        cap.release()
+        ffmpeg_exe = _get_ffmpeg_location() or "ffmpeg"
+        proc = subprocess.run([ffmpeg_exe, "-i", video_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+        if m:
+            ff_dur = round(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)), 2)
+            if ff_dur > 0.1:
+                return w, h, ff_dur
+    except Exception:
+        pass
+    return w, h, cv_dur
 
 
 def _parse_subtitle_file(sub_path):
@@ -2270,7 +3364,7 @@ def _detect_audio_silences(video_path, min_silence=0.35, noise_db=-34):
         "-af", f"silencedetect=noise={int(noise_db)}dB:d={float(min_silence):.2f}",
         "-f", "null", "-",
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
     stderr_txt = proc.stderr or ""
 
     starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", stderr_txt)]
@@ -3303,31 +4397,154 @@ def crop_aspect_ratio(clip, aspect_ratio='9:16', source_path=None):
     return clip.crop(x_center=x_center, y_center=h/2, width=new_w, height=new_h)
 
 
+def _get_runtime_setting(key: str, default_val: str = '') -> str:
+    """Safely read an operational setting from SQLite app_settings with fallback."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute(
+            "SELECT setting_value FROM app_settings WHERE setting_key = ? LIMIT 1",
+            (key,),
+        ).fetchone()
+        return str(row['setting_value']) if row else str(default_val)
+    except Exception:
+        return str(default_val)
+    finally:
+        if conn:
+            conn.close()
+
+
+def _is_runtime_setting_true(key: str, default_bool: bool = False) -> bool:
+    raw = _get_runtime_setting(key, 'true' if default_bool else 'false')
+    return str(raw).strip().lower() in ('true', '1', 'yes')
+
+
+def _get_runtime_setting_int(key: str, default_int: int, min_val: int, max_val: int) -> int:
+    try:
+        val = int(_get_runtime_setting(key, str(default_int)))
+        return max(min_val, min(max_val, val))
+    except Exception:
+        return default_int
+
+
+def _run_maintenance_sweep(temp_ttl_sec: int = 3600, orphan_age_sec: int = 600) -> dict:
+    """
+    Safely recover stalled/orphaned jobs, purge expired DB auth locks/tokens,
+    and remove abandoned temp WAV / unreferenced old files while protecting active jobs.
+    """
+    now = time.time()
+    now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    stats = {
+        'expired_revoked_tokens': 0,
+        'expired_upload_locks': 0,
+        'old_password_resets': 0,
+        'old_email_verifications': 0,
+        'recovered_orphan_jobs': 0,
+        'deleted_temp_files': 0,
+        'deleted_stale_files': 0,
+    }
+    protected = set()
+    active_job_files = set()
+    active_job_ids = set()
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        stats['expired_revoked_tokens'] = conn.execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (now,)).rowcount
+        stats['expired_upload_locks'] = conn.execute("DELETE FROM upload_locks WHERE expires_at < ?", (now,)).rowcount
+        stats['old_password_resets'] = conn.execute("DELETE FROM password_resets WHERE expires_at < ? AND used = 1", (now - 86400,)).rowcount
+        stats['old_email_verifications'] = conn.execute("DELETE FROM email_verifications WHERE expires_at < ?", (now - 86400,)).rowcount
+
+        # Recover stalled jobs whose heartbeat stopped for > orphan_age_sec
+        orphan_cutoff = now - max(300, int(orphan_age_sec))
+        orphan_rows = conn.execute(
+            """
+            SELECT job_id FROM video_jobs
+            WHERE status IN ('queued', 'processing')
+              AND heartbeat_at > 0 AND heartbeat_at < ?
+            """,
+            (orphan_cutoff,),
+        ).fetchall()
+        for oj in orphan_rows:
+            jid = oj['job_id']
+            conn.execute(
+                """
+                UPDATE video_jobs
+                SET status = 'failed',
+                    stage = 'failed',
+                    stage_label = 'Timed out or interrupted during processing',
+                    error_message = COALESCE(error_message, 'Timed out or interrupted during processing'),
+                    completed_at = ?
+                WHERE job_id = ? AND status IN ('queued', 'processing')
+                """,
+                (now_iso, jid),
+            )
+            conn.execute(
+                "UPDATE quota_reservations SET status = 'released', updated_at = ? WHERE job_id = ? AND status = 'reserved'",
+                (now_iso, jid),
+            )
+            stats['recovered_orphan_jobs'] += 1
+        conn.commit()
+
+        for r in conn.execute("SELECT base_filename, rendered_filename FROM clips").fetchall():
+            if r["base_filename"]:
+                protected.add(r["base_filename"])
+            if r["rendered_filename"]:
+                protected.add(r["rendered_filename"])
+        for r in conn.execute(
+            "SELECT job_id, source_filename FROM video_jobs WHERE status IN ('uploaded', 'queued', 'processing')"
+        ).fetchall():
+            if r["job_id"]:
+                active_job_ids.add(r["job_id"])
+            if r["source_filename"]:
+                active_job_files.add(r["source_filename"])
+        for r in conn.execute("SELECT filename FROM upload_locks WHERE filename IS NOT NULL").fetchall():
+            if r["filename"]:
+                active_job_files.add(r["filename"])
+    except Exception:
+        pass
+    finally:
+        if conn:
+            conn.close()
+
+    for folder in [UPLOAD_FOLDER, STATIC_FOLDER, CAPTIONS_FOLDER]:
+        if not os.path.isdir(folder):
+            continue
+        for filename in os.listdir(folder):
+            if filename in protected or any(filename.startswith(os.path.splitext(p)[0]) for p in protected):
+                continue
+            if filename in active_job_files or any(filename.startswith(os.path.splitext(a)[0]) for a in active_job_files):
+                continue
+            # Never remove a live job's temp WAV file
+            if any(jid in filename for jid in active_job_ids):
+                continue
+            file_path = os.path.join(folder, filename)
+            if not os.path.isfile(file_path):
+                continue
+            is_temp_wav = filename.startswith(("_tmp_", "_seg_")) and filename.endswith(".wav")
+            ttl = temp_ttl_sec if is_temp_wav else 86400
+            try:
+                if os.path.getmtime(file_path) < now - ttl:
+                    os.remove(file_path)
+                    if is_temp_wav:
+                        stats['deleted_temp_files'] += 1
+                    else:
+                        stats['deleted_stale_files'] += 1
+            except OSError:
+                pass
+    return stats
+
+
 def cleanup_old_files():
     while True:
-        time.sleep(3600)
-        protected = set()
-        try:
-            conn = get_db_connection()
-            for r in conn.execute("SELECT base_filename, rendered_filename FROM clips").fetchall():
-                protected.add(r["base_filename"])
-                protected.add(r["rendered_filename"])
-            conn.close()
-        except Exception:
-            pass
-        for folder in [UPLOAD_FOLDER, STATIC_FOLDER]:
-            for filename in os.listdir(folder):
-                if filename in protected or any(filename.startswith(os.path.splitext(p)[0]) for p in protected):
-                    continue
-                file_path = os.path.join(folder, filename)
-                if os.path.isfile(file_path) and os.path.getmtime(file_path) < time.time() - 86400:
-                    os.remove(file_path)
-                    print(f"🗑️  Cleaned up old file: {filename}")
+        time.sleep(900)
+        _run_maintenance_sweep()
 
 
 # --- Async Job Queue ---
 _jobs = {}
 _jobs_lock = threading.Lock()
+_CAPTION_JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="caption_worker")
 
 
 def _update_job(job_id, **fields):
@@ -3571,13 +4788,40 @@ def _generate_clips_from_video(
 def get_job_status(current_user, job_id):
     with _jobs_lock:
         job = _jobs.get(job_id)
-        if not job or job.get('user_email') != current_user:
+        if job and job.get('user_email', '').lower() == current_user.lower():
+            return jsonify(dict(job))
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute(
+            "SELECT job_id, user_email, status, progress, stage, stage_label, error_message, result_json FROM video_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if not row or (row['user_email'] or '').lower() != current_user.lower():
             return jsonify({'error': 'Job not found'}), 404
-        return jsonify(dict(job))
+        out = {
+            'job_id': row['job_id'],
+            'user_email': row['user_email'],
+            'status': row['status'],
+            'progress': row['progress'],
+            'stage': row['stage'],
+            'stage_label': row['stage_label'],
+            'error': row['error_message'],
+        }
+        if row['result_json']:
+            try:
+                out['result'] = json.loads(row['result_json'])
+            except Exception:
+                pass
+        return jsonify(out)
+    finally:
+        if conn:
+            conn.close()
 
 
 @app.route('/upload', methods=['POST'])
 @token_required
+@private_workspace_required
 @rate_limit(max_calls=15, window_seconds=60)
 def upload_video(current_user):
     allowed, plan, used, limit = _check_user_quota(current_user)
@@ -3673,6 +4917,7 @@ def upload_video(current_user):
 
 @app.route('/youtube-upload', methods=['POST'])
 @token_required
+@private_workspace_required
 @rate_limit(max_calls=15, window_seconds=60)
 def youtube_upload(current_user):
     allowed, plan, used, limit = _check_user_quota(current_user)
@@ -3823,20 +5068,92 @@ def youtube_upload(current_user):
         return jsonify({'error': f'Failed to import video: {str(e)}'}), 500
 
 
+def _is_clip_asset_owner(conn, filename: str, user_email: str) -> bool:
+    """Verify ownership of private clip assets in STATIC_FOLDER (fail closed)."""
+    email_key = (user_email or '').strip().lower()
+    if not filename or not email_key:
+        return False
+    # Synthesized Creator Template showcase clips require Private Workspace authorization
+    if filename.startswith("tpl_"):
+        return _is_private_workspace_authorized()
+
+    stem = os.path.splitext(filename)[0]
+    if stem.endswith(".project"):
+        stem = os.path.splitext(stem)[0]
+    row = conn.execute(
+        """
+        SELECT user_email FROM clips
+        WHERE rendered_filename = ? OR base_filename = ?
+           OR rendered_filename LIKE ? OR base_filename LIKE ?
+        LIMIT 1
+        """,
+        (filename, filename, f"{stem}.%", f"{stem}.%"),
+    ).fetchone()
+    if row:
+        return (row['user_email'] or '').strip().lower() == email_key
+    return False
+
+
 @app.route('/static/clips/<path:filename>')
 def serve_clip(filename):
+    safe_name = os.path.basename((filename or "").strip())
+    if not safe_name or safe_name != (filename or "").strip():
+        return jsonify({'error': 'Invalid clip filename'}), 400
+    full_path = os.path.abspath(os.path.join(STATIC_FOLDER, safe_name))
+    root = os.path.abspath(STATIC_FOLDER)
+    if not full_path.startswith(root + os.sep):
+        return jsonify({'error': 'Invalid clip path'}), 400
+
+    token = None
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        token = auth_header.split(' ', 1)[1].strip()
+    elif request.args.get('mt'):
+        token = request.args.get('mt', '').strip()
+    elif request.cookies.get(ACCESS_COOKIE_NAME):
+        token = request.cookies.get(ACCESS_COOKIE_NAME, '').strip()
+
+    if not token:
+        return jsonify({'error': 'Authentication required to access private clip media.', 'code': 'AUTH_REQUIRED'}), 401
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        user_row, _, err = _verify_request_token_and_user(conn, token, expected_filename=safe_name)
+        if err is not None:
+            return err
+
+        if not _is_clip_asset_owner(conn, safe_name, user_row['email']):
+            return jsonify({'error': 'Access denied: you do not own this clip asset.', 'code': 'FORBIDDEN_ASSET'}), 403
+
+        _touch_user_activity(
+            conn,
+            user_row['email'].lower(),
+            current_last_activity=user_row['last_activity_at'],
+            min_interval_sec=30,
+        )
+    finally:
+        if conn:
+            conn.close()
+
+    if not os.path.exists(full_path):
+        return jsonify({'error': 'Clip not found'}), 404
+
     if request.args.get('download') == '1':
-        raw_name = (request.args.get('name') or os.path.basename(filename)).strip()
-        safe_dl = secure_filename(raw_name) or os.path.basename(filename)
+        raw_name = (request.args.get('name') or safe_name).strip()
+        safe_dl = secure_filename(raw_name) or safe_name
         if not safe_dl.lower().endswith('.mp4'):
             safe_dl = f"{os.path.splitext(safe_dl)[0]}.mp4"
-        return send_from_directory(
+        resp = send_from_directory(
             STATIC_FOLDER,
-            filename,
+            safe_name,
             as_attachment=True,
             download_name=safe_dl,
         )
-    return send_from_directory(STATIC_FOLDER, filename)
+    else:
+        resp = send_from_directory(STATIC_FOLDER, safe_name)
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
 
 
 @app.route('/static/music/<path:filename>')
@@ -3851,6 +5168,7 @@ def serve_sfx(filename):
 
 @app.route('/sfx-library', methods=['GET'])
 @token_required
+@private_workspace_required
 def list_sfx_library(current_user):
     _ensure_sfx_pack()
     items = [{**item, "url": f"/static/sfx/{item['filename']}"} for item in _SFX_CATALOG]
@@ -3860,6 +5178,772 @@ def list_sfx_library(current_user):
 @app.route('/static/overlays/<path:filename>')
 def serve_overlay(filename):
     return send_from_directory(OVERLAY_FOLDER, filename)
+
+
+@app.route('/static/captions_tool/<path:filename>')
+def serve_captions_tool_asset(filename):
+    safe_name, full_path = _resolve_captions_tool_path(filename)
+    if not safe_name:
+        return jsonify({'error': 'Invalid media filename'}), 400
+
+    token = None
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        token = auth_header.split(' ', 1)[1].strip()
+    elif request.args.get('mt'):
+        token = request.args.get('mt', '').strip()
+    elif request.cookies.get(ACCESS_COOKIE_NAME):
+        token = request.cookies.get(ACCESS_COOKIE_NAME, '').strip()
+
+    if not token:
+        return jsonify({'error': 'Authentication required to access private media.', 'code': 'AUTH_REQUIRED'}), 401
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        user_row, _, err = _verify_request_token_and_user(conn, token, expected_filename=safe_name)
+        if err is not None:
+            return err
+
+        if not _is_captions_asset_owner(safe_name, user_row['email'], fail_closed=True):
+            return jsonify({'error': 'Access denied: you do not own this media asset.', 'code': 'FORBIDDEN_ASSET'}), 403
+
+        _touch_user_activity(
+            conn,
+            user_row['email'].lower(),
+            current_last_activity=user_row['last_activity_at'],
+            min_interval_sec=30,
+        )
+    finally:
+        if conn:
+            conn.close()
+
+    if not os.path.exists(full_path):
+        return jsonify({'error': 'Media file not found'}), 404
+
+    if request.args.get('download') == '1':
+        raw_name = (request.args.get('name') or safe_name).strip()
+        safe_dl = secure_filename(raw_name) or safe_name
+        resp = send_from_directory(
+            CAPTIONS_FOLDER,
+            safe_name,
+            as_attachment=True,
+            download_name=safe_dl,
+        )
+    else:
+        resp = send_from_directory(CAPTIONS_FOLDER, safe_name)
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+def _register_captions_asset(filename: str, user_id: str, user_email: str, file_size: int = 0, duration: float = 0.0):
+    """Record authoritative owner for an uploaded captions asset."""
+    if not filename or not user_email:
+        return
+    now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO captions_assets (filename, user_id, user_email, file_size, duration, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (filename, user_id or '', user_email.strip().lower(), int(file_size or 0), float(duration or 0.0), now_iso),
+        )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        if conn:
+            conn.close()
+
+
+def _is_captions_asset_owner(filename: str, user_email: str, fail_closed: bool = True) -> bool:
+    """Enforce fail-closed cross-user ownership on captions assets tracked in captions_assets or video_jobs."""
+    email_key = (user_email or '').strip().lower()
+    if not filename or not email_key:
+        return False
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute(
+            "SELECT user_email FROM captions_assets WHERE filename = ?",
+            (filename,),
+        ).fetchone()
+        if row:
+            return (row['user_email'] or '').strip().lower() == email_key
+        job_row = conn.execute(
+            "SELECT user_email FROM video_jobs WHERE source_filename = ? ORDER BY created_at DESC LIMIT 1",
+            (filename,),
+        ).fetchone()
+        if job_row:
+            return (job_row['user_email'] or '').strip().lower() == email_key
+        return False if fail_closed else True
+    except Exception:
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def _resolve_captions_tool_path(filename):
+    """Safely resolve a file strictly inside CAPTIONS_FOLDER."""
+    safe_name = os.path.basename((filename or "").strip())
+    if not safe_name or safe_name != (filename or "").strip():
+        return None, None
+    full_path = os.path.abspath(os.path.join(CAPTIONS_FOLDER, safe_name))
+    root = os.path.abspath(CAPTIONS_FOLDER)
+    if not full_path.startswith(root + os.sep):
+        return None, None
+    return safe_name, full_path
+
+
+@app.route('/captions-tool/languages', methods=['GET'])
+def captions_tool_languages():
+    return jsonify({"success": True, "languages": SUPPORTED_CAPTION_LANGUAGES})
+
+
+@app.route('/captions-tool/upload', methods=['POST'])
+@token_required
+@rate_limit(max_calls=20, window_seconds=60)
+def captions_tool_upload(current_user):
+    """Upload a standalone video into CAPTIONS_FOLDER with single-upload lock & strict <=90s media validation."""
+    if 'video' not in request.files:
+        return jsonify({'error': 'No video file provided'}), 400
+    f = request.files['video']
+    if not f or not f.filename:
+        return jsonify({'error': 'Empty video file'}), 400
+
+    ext = os.path.splitext(f.filename)[1].lower().lstrip('.')
+    if ext not in {'mp4', 'mov', 'webm', 'avi', 'mkv'}:
+        return jsonify({'error': 'Unsupported video format. Allowed: MP4, MOV, WebM, AVI, MKV'}), 400
+
+    lock_id = _acquire_upload_lock(current_user, f.filename)
+    if not lock_id:
+        return jsonify({
+            'error': 'Another video upload is already in progress for your account. Please wait until it finishes.',
+            'code': 'CONCURRENT_UPLOAD',
+        }), 409
+
+    lock_hb_stop = _start_upload_lock_heartbeat(current_user, lock_id)
+    safe_orig = secure_filename(f.filename) or f"video.{ext}"
+    uid = uuid.uuid4().hex[:8]
+    saved_name = f"cap_{uid}_{safe_orig}"
+    video_path = os.path.join(CAPTIONS_FOLDER, saved_name)
+
+    try:
+        f.save(video_path)
+        meta = validate_uploaded_media_file(
+            video_path,
+            original_filename=f.filename,
+            claimed_mimetype=(f.mimetype or ''),
+            max_duration_sec=MAX_CAPTION_DURATION_SEC,
+            max_bytes=MAX_CONTENT_LENGTH,
+            ffmpeg_exe=_get_ffmpeg_location() or "ffmpeg",
+        )
+
+        w = meta['width']
+        h = meta['height']
+        duration = meta['duration']
+        fps = meta['fps']
+        has_audio = meta['has_audio']
+        file_size = meta['file_size']
+        _register_captions_asset(
+            saved_name,
+            getattr(g, 'current_user_id', '') or '',
+            current_user,
+            file_size=file_size,
+            duration=duration,
+        )
+
+        cap = cv2.VideoCapture(video_path)
+        thumb_name = f"cap_{uid}_thumb.jpg"
+        thumb_path = os.path.join(CAPTIONS_FOLDER, thumb_name)
+        thumb_url = None
+        if cap.isOpened():
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            target_frame = min(max(0, total_frames // 5), max(0, total_frames - 1))
+            if target_frame > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+            ok, frame = cap.read()
+            if not ok:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ok, frame = cap.read()
+            if ok and frame is not None:
+                cv2.imwrite(thumb_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                thumb_url = f"/static/captions_tool/{thumb_name}"
+                _register_captions_asset(
+                    thumb_name,
+                    getattr(g, 'current_user_id', '') or '',
+                    current_user,
+                    file_size=os.path.getsize(thumb_path) if os.path.exists(thumb_path) else 0,
+                    duration=0.0,
+                )
+            cap.release()
+
+        uid_val = getattr(g, 'current_user_id', '') or ''
+        sess_jti = getattr(g, 'current_token_jti', '') or ''
+        tok_ver = getattr(g, 'current_token_version', 1)
+        vid_mt = _generate_media_token(current_user, uid_val, saved_name, parent_jti=sess_jti, token_version=tok_ver)
+        thumb_mt = (
+            _generate_media_token(current_user, uid_val, thumb_name, parent_jti=sess_jti, token_version=tok_ver)
+            if thumb_url
+            else None
+        )
+
+        return jsonify({
+            'success': True,
+            'filename': saved_name,
+            'url': f"/static/captions_tool/{saved_name}",
+            'media_token': vid_mt,
+            'thumbnail_url': thumb_url,
+            'thumbnail_media_token': thumb_mt,
+            'width': w,
+            'height': h,
+            'duration': duration,
+            'fps': fps,
+            'has_audio': has_audio,
+            'file_size': file_size,
+            'max_duration_limit': MAX_CAPTION_DURATION_SEC,
+        })
+    except ValueError as ve:
+        if os.path.exists(video_path):
+            try:
+                os.remove(video_path)
+            except OSError:
+                pass
+        msg = str(ve)
+        return jsonify({
+            'error': msg,
+            'code': 'DURATION_EXCEEDED' if '90-second limit' in msg else 'INVALID_MEDIA',
+        }), 400
+    except Exception as e:
+        if os.path.exists(video_path):
+            try:
+                os.remove(video_path)
+            except OSError:
+                pass
+        return jsonify({'error': f'Failed to inspect uploaded video: {str(e)}'}), 500
+    finally:
+        lock_hb_stop.set()
+        _release_upload_lock(current_user, lock_id)
+
+
+@app.route('/captions-tool/generate', methods=['POST'])
+@token_required
+@rate_limit(max_calls=20, window_seconds=60)
+def captions_tool_generate(current_user):
+    """Run async Whisper speech recognition + phonetic transliteration with strict <=90s & single-job lock."""
+    body = request.get_json(silent=True) or {}
+    safe_name, video_path = _resolve_captions_tool_path(body.get('filename', ''))
+    if not safe_name or not os.path.exists(video_path):
+        return jsonify({'error': 'Uploaded video not found'}), 404
+    if not _is_captions_asset_owner(safe_name, current_user):
+        return jsonify({'error': 'Access denied: you do not own this video asset.', 'code': 'FORBIDDEN_ASSET'}), 403
+
+    # Independently re-validate media before starting transcription (never trust client metadata)
+    try:
+        media_meta = validate_uploaded_media_file(
+            video_path,
+            original_filename=safe_name,
+            max_duration_sec=MAX_CAPTION_DURATION_SEC,
+            max_bytes=MAX_CONTENT_LENGTH,
+            ffmpeg_exe=_get_ffmpeg_location() or "ffmpeg",
+        )
+    except ValueError as ve:
+        return jsonify({'error': str(ve)}), 400
+
+    mode = (body.get('mode') or 'transliteration').strip().lower()
+    if mode not in ('transliteration', 'original', 'translation'):
+        mode = 'transliteration'
+    language = (body.get('language') or 'auto').strip().lower()
+    target_language = (body.get('target_language') or 'en').strip().lower()
+    max_chars_per_line = max(16, min(72, int(body.get('max_chars_per_line') or 38)))
+    idempotency_key = (body.get('idempotency_key') or request.headers.get('Idempotency-Key') or '').strip()
+
+    job_id = uuid.uuid4().hex
+    outcome, payload, msg = _reserve_generation_slot(
+        job_id,
+        current_user,
+        safe_name,
+        media_meta['duration'],
+        media_meta['file_size'],
+        idempotency_key=idempotency_key,
+    )
+    if outcome == 'idempotent_replay':
+        return jsonify({'success': True, **payload}), (200 if payload.get('status') == 'completed' else 202)
+    if outcome == 'concurrent_conflict':
+        return jsonify({'error': msg, 'code': 'CONCURRENT_GENERATION'}), 409
+    if outcome == 'quota_exceeded':
+        return jsonify({'error': msg, 'code': 'QUOTA_EXCEEDED', 'quota': payload}), 429
+    if outcome != 'reserved':
+        return jsonify({'error': msg or 'Could not reserve generation slot.'}), 500
+
+    with _jobs_lock:
+        _jobs[job_id] = {
+            'job_id': job_id,
+            'user_email': current_user,
+            'status': 'queued',
+            'progress': 4,
+            'stage': 'queued',
+            'stage_label': 'Queued for caption worker...',
+            'result': None,
+            'error': None,
+        }
+
+    def _is_cancelled():
+        with _jobs_lock:
+            j = _jobs.get(job_id)
+            if j and j.get('status') in ('cancelled', 'failed', 'completed'):
+                return True
+        c_chk = None
+        try:
+            c_chk = get_db_connection()
+            r_chk = c_chk.execute("SELECT status FROM video_jobs WHERE job_id = ? LIMIT 1", (job_id,)).fetchone()
+            return bool(r_chk and r_chk['status'] in ('cancelled', 'failed', 'completed'))
+        except Exception:
+            return False
+        finally:
+            if c_chk:
+                c_chk.close()
+
+    job_timeout_sec = _get_runtime_setting_int('job_timeout_sec', 600, 60, 1800)
+    cloud_asr_fn = _call_gemini_audio_json if _is_runtime_setting_true('allow_cloud_asr', False) else None
+
+    def _run():
+        t_start = time.time()
+        wav_path = os.path.join(CAPTIONS_FOLDER, f"_tmp_{job_id}.wav")
+        try:
+            if _is_cancelled():
+                raise RuntimeError("Generation cancelled by user.")
+            source_duration = media_meta['duration']
+            _update_job(job_id, status='processing', progress=14, stage='extracting_audio', stage_label='Extracting 16 kHz synchronized audio track...')
+            _heartbeat_video_job_db(job_id, 14, 'extracting_audio', 'Extracting 16 kHz synchronized audio track...')
+            extract_audio(video_path, wav_path)
+            if _is_cancelled():
+                raise RuntimeError("Generation cancelled by user.")
+            if (time.time() - t_start) > job_timeout_sec:
+                raise TimeoutError("Caption generation exceeded maximum processing time.")
+            if not os.path.exists(wav_path) or os.path.getsize(wav_path) < 128:
+                raise RuntimeError("Audio extraction returned empty audio.")
+
+            wav_dur = _get_wav_duration(wav_path)
+            if source_duration >= 2.0 and wav_dur > 0.0 and (source_duration - wav_dur) > max(2.5, source_duration * 0.15):
+                print(f"⚠️ Audio duration mismatch: source={source_duration}s vs wav={wav_dur}s")
+
+            def _cb(pct, label):
+                if _is_cancelled():
+                    raise RuntimeError("Generation cancelled by user.")
+                if (time.time() - t_start) > job_timeout_sec:
+                    raise TimeoutError("Caption generation exceeded maximum processing time.")
+                _update_job(job_id, progress=pct, stage='transcribing', stage_label=label)
+                _heartbeat_video_job_db(job_id, pct, 'transcribing', label)
+
+            res = analyze_and_transcribe_audio(
+                wav_path,
+                language=language,
+                mode=mode,
+                target_language=target_language,
+                max_chars_per_line=max_chars_per_line,
+                gemini_json_fn=_call_gemini_json_raw,
+                gemini_audio_fn=cloud_asr_fn,
+                google_translator=translator,
+                progress_cb=_cb,
+                source_duration=source_duration,
+            )
+
+            if _is_cancelled():
+                raise RuntimeError("Generation cancelled by user.")
+
+            validation = res.get('validation') or {}
+            if not validation.get('is_complete', True):
+                issues_list = validation.get('issues') or ['Transcription completeness validation failed']
+                raise RuntimeError(f"Incomplete caption generation: {'; '.join(issues_list)}")
+
+            proc_sec = round(time.time() - t_start, 2)
+            full_result = {'success': True, **res}
+            committed = _finalize_video_job_and_quota(
+                job_id,
+                status='completed',
+                progress=100,
+                stage='completed',
+                stage_label='Captions synchronized & validated!',
+                processing_duration_sec=proc_sec,
+                result_payload=full_result,
+            )
+            if committed:
+                _update_job(
+                    job_id,
+                    status='completed',
+                    progress=100,
+                    stage='completed',
+                    stage_label='Captions synchronized & validated!',
+                    result=full_result,
+                )
+        except BaseException as exc:
+            proc_sec = round(time.time() - t_start, 2)
+            is_cancel = _is_cancelled() or 'cancelled' in str(exc).lower()
+            final_st = 'cancelled' if is_cancel else 'failed'
+            print(f"❌ Captions job {job_id} {final_st}: {exc}")
+            committed_err = _finalize_video_job_and_quota(
+                job_id,
+                status=final_st,
+                progress=100,
+                stage=final_st,
+                stage_label='Generation cancelled' if is_cancel else 'Caption generation failed',
+                error_message=str(exc)[:500],
+                processing_duration_sec=proc_sec,
+            )
+            if committed_err:
+                _update_job(
+                    job_id,
+                    status=final_st,
+                    progress=100,
+                    stage=final_st,
+                    stage_label='Generation cancelled' if is_cancel else 'Caption generation failed',
+                    error=str(exc),
+                )
+        finally:
+            if os.path.exists(wav_path):
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
+            # Prune expired completed/failed/cancelled job records (> 2 hours)
+            cutoff = time.time() - 7200
+            with _jobs_lock:
+                if job_id in _jobs:
+                    _jobs[job_id].setdefault('finished_at', time.time())
+                stale = [jid for jid, jv in _jobs.items() if jv.get('finished_at', time.time()) < cutoff]
+                for jid in stale:
+                    _jobs.pop(jid, None)
+
+    _CAPTION_JOB_EXECUTOR.submit(_run)
+    return jsonify({'success': True, 'job_id': job_id, 'status': 'queued'}), 202
+
+
+@app.route('/captions-tool/cancel/<job_id>', methods=['POST'])
+@token_required
+def captions_tool_cancel(current_user, job_id):
+    """Cancel an active generation job cleanly and release its daily quota reservation."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute(
+            "SELECT user_email, status FROM video_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if not row or (row['user_email'] or '').lower() != current_user.lower():
+            return jsonify({'error': 'Job not found'}), 404
+        if row['status'] in ('completed', 'failed', 'cancelled'):
+            return jsonify({'success': True, 'status': row['status'], 'quota_released': False})
+    finally:
+        if conn:
+            conn.close()
+
+    _update_job(job_id, status='cancelled', stage='cancelled', stage_label='Generation cancelled', error='Generation cancelled by user.')
+    _finalize_video_job_and_quota(
+        job_id,
+        status='cancelled',
+        progress=100,
+        stage='cancelled',
+        stage_label='Generation cancelled',
+        error_message='Generation cancelled by user.',
+    )
+    return jsonify({'success': True, 'status': 'cancelled', 'quota_released': True})
+
+
+@app.route('/captions-tool/convert-mode', methods=['POST'])
+@token_required
+@rate_limit(max_calls=30, window_seconds=60)
+def captions_tool_convert_mode(current_user):
+    """Switch existing cues between Phonetic Transliteration, Original Script, and Translation without re-transcribing."""
+    body = request.get_json(silent=True) or {}
+    cues = body.get('cues') or []
+    mode = (body.get('mode') or 'transliteration').strip().lower()
+    source_lang = (body.get('source_language') or 'auto').strip().lower()
+    target_language = (body.get('target_language') or 'en').strip().lower()
+
+    if not isinstance(cues, list) or not cues:
+        return jsonify({'error': 'No caption cues provided'}), 400
+
+    normalized = normalize_cue_timings(cues)
+    if mode == 'original':
+        out = []
+        for c in normalized:
+            item = dict(c)
+            orig = (item.get('original_text') or item.get('text') or '').strip()
+            item['text'] = orig
+            if item.get('original_words'):
+                item['words'] = item['original_words']
+            out.append(item)
+        return jsonify({'success': True, 'mode': 'original', 'engine': 'original-script', 'cues': out})
+
+    if mode == 'translation':
+        translated, eng = translate_cues(
+            normalized,
+            target_language=target_language,
+            source_lang=source_lang,
+            gemini_json_fn=_call_gemini_json_raw,
+            google_translator=translator,
+        )
+        return jsonify({'success': True, 'mode': 'translation', 'engine': eng, 'cues': translated})
+
+    # Default: Phonetic Transliteration (Mode A)
+    translit, eng = transliterate_cues_phonetic(
+        normalized,
+        source_lang=source_lang,
+        gemini_json_fn=_call_gemini_json_raw,
+    )
+    return jsonify({'success': True, 'mode': 'transliteration', 'engine': eng, 'cues': translit})
+
+
+@app.route('/captions-tool/regenerate-segment', methods=['POST'])
+@token_required
+@rate_limit(max_calls=25, window_seconds=60)
+def captions_tool_regenerate_segment(current_user):
+    """Re-transcribe a single [start, end] cue using accurate sample seek + acoustic context padding."""
+    body = request.get_json(silent=True) or {}
+    safe_name, video_path = _resolve_captions_tool_path(body.get('filename', ''))
+    if not safe_name or not os.path.exists(video_path):
+        return jsonify({'error': 'Video not found'}), 404
+    if not _is_captions_asset_owner(safe_name, current_user):
+        return jsonify({'error': 'Access denied: you do not own this video asset.', 'code': 'FORBIDDEN_ASSET'}), 403
+
+    _, _, total_vid_dur = _get_video_info(video_path)
+    start_s = max(0.0, float(body.get('start', 0.0)))
+    end_s = max(start_s + 0.3, float(body.get('end', start_s + 2.0)))
+    if total_vid_dur > 0:
+        end_s = min(total_vid_dur, end_s)
+
+    # Pad +/-1.5s acoustic context so short 1-2s cues aren't truncated by Whisper/Gemini windowing
+    pad_s = 1.5
+    ctx_start = max(0.0, start_s - pad_s)
+    ctx_end = (min(total_vid_dur, end_s + pad_s) if total_vid_dur > 0 else end_s + pad_s)
+    language = (body.get('language') or 'auto').strip().lower()
+    mode = (body.get('mode') or 'transliteration').strip().lower()
+    target_language = (body.get('target_language') or 'en').strip().lower()
+
+    wav_path = os.path.join(CAPTIONS_FOLDER, f"_seg_{uuid.uuid4().hex[:8]}.wav")
+    try:
+        exe = _get_ffmpeg_location() or "ffmpeg"
+        # Post-input -ss ensures sample-exact trim synced with container audio PTS (not keyframe snapped)
+        cmd = [
+            exe, "-y",
+            "-i", video_path,
+            "-ss", f"{ctx_start:.3f}",
+            "-t", f"{max(0.4, ctx_end - ctx_start):.3f}",
+            "-vn", "-af", "aresample=async=1:first_pts=0",
+            "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+            wav_path,
+        ]
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=180)
+        if not os.path.exists(wav_path) or os.path.getsize(wav_path) < 128:
+            return jsonify({'error': 'Could not extract audio for selected segment'}), 400
+
+        cloud_asr_fn = _call_gemini_audio_json if _is_runtime_setting_true('allow_cloud_asr', False) else None
+        res = analyze_and_transcribe_audio(
+            wav_path,
+            language=language,
+            mode=mode,
+            target_language=target_language,
+            gemini_json_fn=_call_gemini_json_raw,
+            gemini_audio_fn=cloud_asr_fn,
+            google_translator=translator,
+            source_duration=(ctx_end - ctx_start),
+        )
+        seg_cues = res.get('cues') or []
+        if not seg_cues:
+            return jsonify({'error': 'No speech detected in selected time range'}), 400
+
+        # Filter returned cues back to the target [start_s, end_s] window using context offset
+        selected_cues = []
+        for c in seg_cues:
+            abs_c_start = ctx_start + float(c.get('start', 0.0))
+            abs_c_end = ctx_start + float(c.get('end', 0.0))
+            cue_len = max(0.1, abs_c_end - abs_c_start)
+            overlap = min(end_s, abs_c_end) - max(start_s, abs_c_start)
+            if overlap >= min(0.35, cue_len * 0.4):
+                selected_cues.append(c)
+        if not selected_cues:
+            selected_cues = seg_cues
+
+        combined_text = " ".join(c.get('text', '').strip() for c in selected_cues if c.get('text', '').strip()).strip()
+        combined_orig = " ".join(c.get('original_text', '').strip() for c in selected_cues if c.get('original_text', '').strip()).strip()
+        combined_rom = " ".join(c.get('transliterated_text', '').strip() for c in selected_cues if c.get('transliterated_text', '').strip()).strip()
+        combined_words = []
+        for c in selected_cues:
+            for w in (c.get('words') or []):
+                ws = ctx_start + float(w['start'])
+                we = ctx_start + float(w['end'])
+                clamped_s = round(max(start_s, min(end_s - 0.04, ws)), 2)
+                clamped_e = round(min(end_s, max(clamped_s + 0.04, we)), 2)
+                combined_words.append({
+                    'word': w['word'],
+                    'start': clamped_s,
+                    'end': clamped_e,
+                })
+
+        return jsonify({
+            'success': True,
+            'detected_language': res.get('detected_language'),
+            'engine': res.get('engine'),
+            'cue': {
+                'text': combined_text,
+                'original_text': combined_orig or combined_text,
+                'transliterated_text': combined_rom or combined_text,
+                'words': combined_words,
+            },
+        })
+    except Exception as e:
+        return jsonify({'error': f'Segment regeneration failed: {str(e)}'}), 500
+    finally:
+        if os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+
+
+@app.route('/captions-tool/export', methods=['POST'])
+@token_required
+@rate_limit(max_calls=15, window_seconds=60)
+def captions_tool_export(current_user):
+    """Burn customized captions into MP4 (preserving original audio) and export SRT, VTT, TXT & Romanized TXT."""
+    body = request.get_json(silent=True) or {}
+    safe_name, video_path = _resolve_captions_tool_path(body.get('filename', ''))
+    if not safe_name or not os.path.exists(video_path):
+        return jsonify({'error': 'Source video not found'}), 404
+    if not _is_captions_asset_owner(safe_name, current_user):
+        return jsonify({'error': 'Access denied: you do not own this video asset.', 'code': 'FORBIDDEN_ASSET'}), 403
+
+    cues = body.get('cues') or []
+    if not isinstance(cues, list) or not cues:
+        return jsonify({'error': 'No captions to export'}), 400
+
+    style = body.get('style') if isinstance(body.get('style'), dict) else {}
+    resolution = (body.get('resolution') or 'original').strip().lower()
+    if resolution not in ('original', '1080p', '720p'):
+        resolution = 'original'
+    quality = (body.get('quality') or 'high').strip().lower()
+    if quality not in ('high', 'balanced', 'compact'):
+        quality = 'high'
+
+    max_chars = max(16, min(72, int(style.get('maxCharsPerLine') or 38)))
+    normalized_cues = normalize_cue_timings(cues)
+
+    stem = os.path.splitext(safe_name)[0]
+    tag = uuid.uuid4().hex[:6]
+    ass_path = os.path.join(CAPTIONS_FOLDER, f"{stem}_{tag}.ass")
+    srt_name = f"{stem}_subtitles_{tag}.srt"
+    vtt_name = f"{stem}_subtitles_{tag}.vtt"
+    txt_name = f"{stem}_transcript_{tag}.txt"
+    rom_txt_name = f"{stem}_romanized_{tag}.txt"
+    out_mp4_name = f"{stem}_captioned_{tag}.mp4"
+
+    srt_path = os.path.join(CAPTIONS_FOLDER, srt_name)
+    vtt_path = os.path.join(CAPTIONS_FOLDER, vtt_name)
+    txt_path = os.path.join(CAPTIONS_FOLDER, txt_name)
+    rom_txt_path = os.path.join(CAPTIONS_FOLDER, rom_txt_name)
+    out_mp4_path = os.path.join(CAPTIONS_FOLDER, out_mp4_name)
+
+    try:
+        src_w, src_h, src_dur = _get_video_info(video_path)
+        has_audio = _has_audio_stream(video_path)
+        aspect_ratio = (body.get('aspect_ratio') or 'original').strip()
+        fit_mode = (body.get('fit_mode') or 'crop').strip().lower()
+        if fit_mode not in ('crop', 'blur_fill', 'pad'):
+            fit_mode = 'crop'
+        custom_w = int(body.get('custom_ratio_w') or 9)
+        custom_h = int(body.get('custom_ratio_h') or 16)
+
+        out_w, out_h = compute_export_dimensions(
+            src_w,
+            src_h,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            custom_w=custom_w,
+            custom_h=custom_h,
+        )
+
+        write_captions_srt(normalized_cues, srt_path, max_chars_per_line=max_chars)
+        write_captions_vtt(normalized_cues, vtt_path, max_chars_per_line=max_chars)
+        write_captions_txt(normalized_cues, txt_path, field='text')
+        write_captions_txt(normalized_cues, rom_txt_path, field='transliterated_text')
+        write_captions_ass(normalized_cues, ass_path, video_w=out_w, video_h=out_h, style=style)
+
+        burn_captions_video(
+            video_path,
+            ass_path,
+            out_mp4_path,
+            ffmpeg_exe=_get_ffmpeg_location() or "ffmpeg",
+            resolution=resolution,
+            quality=quality,
+            src_w=src_w,
+            src_h=src_h,
+            out_w=out_w,
+            out_h=out_h,
+            aspect_ratio=aspect_ratio,
+            fit_mode=fit_mode,
+            has_audio=has_audio,
+            cues=normalized_cues,
+            style=style,
+            duration=src_dur,
+        )
+        size_bytes = os.path.getsize(out_mp4_path) if os.path.exists(out_mp4_path) else 0
+        uid_val = getattr(g, 'current_user_id', '') or ''
+        sess_jti = getattr(g, 'current_token_jti', '') or ''
+        tok_ver = getattr(g, 'current_token_version', 1)
+        for gen_fn, gen_path in (
+            (out_mp4_name, out_mp4_path),
+            (srt_name, srt_path),
+            (vtt_name, vtt_path),
+            (txt_name, txt_path),
+            (rom_txt_name, rom_txt_path),
+        ):
+            _register_captions_asset(
+                gen_fn,
+                uid_val,
+                current_user,
+                file_size=os.path.getsize(gen_path) if os.path.exists(gen_path) else 0,
+                duration=src_dur if gen_fn == out_mp4_name else 0.0,
+            )
+
+        return jsonify({
+            'success': True,
+            'video_filename': out_mp4_name,
+            'video_url': f"/static/captions_tool/{out_mp4_name}",
+            'video_size_bytes': size_bytes,
+            'export_width': out_w,
+            'export_height': out_h,
+            'aspect_ratio': aspect_ratio,
+            'srt_url': f"/static/captions_tool/{srt_name}",
+            'vtt_url': f"/static/captions_tool/{vtt_name}",
+            'txt_url': f"/static/captions_tool/{txt_name}",
+            'romanized_txt_url': f"/static/captions_tool/{rom_txt_name}",
+            'media_tokens': {
+                'video': _generate_media_token(current_user, uid_val, out_mp4_name, parent_jti=sess_jti, token_version=tok_ver),
+                'srt': _generate_media_token(current_user, uid_val, srt_name, parent_jti=sess_jti, token_version=tok_ver),
+                'vtt': _generate_media_token(current_user, uid_val, vtt_name, parent_jti=sess_jti, token_version=tok_ver),
+                'txt': _generate_media_token(current_user, uid_val, txt_name, parent_jti=sess_jti, token_version=tok_ver),
+                'romanized_txt': _generate_media_token(current_user, uid_val, rom_txt_name, parent_jti=sess_jti, token_version=tok_ver),
+            },
+        })
+    except Exception as e:
+        for partial_p in (out_mp4_path, srt_path, vtt_path, txt_path, rom_txt_path):
+            if partial_p and os.path.exists(partial_p):
+                try:
+                    os.remove(partial_p)
+                except OSError:
+                    pass
+        return jsonify({'error': f'Export failed: {str(e)}'}), 500
+    finally:
+        if os.path.exists(ass_path):
+            try:
+                os.remove(ass_path)
+            except OSError:
+                pass
 
 
 @app.route('/static/branding/logo-animation.mp4')
@@ -3874,6 +5958,7 @@ def serve_logo_animation():
 
 @app.route('/upload-overlay', methods=['POST'])
 @token_required
+@private_workspace_required
 def upload_overlay_endpoint(current_user):
     file = request.files.get('file') or request.files.get('overlay')
     if not file or not file.filename:
@@ -3905,6 +5990,7 @@ def upload_overlay_endpoint(current_user):
 
 @app.route('/create-freeze-frame', methods=['POST'])
 @token_required
+@private_workspace_required
 def create_freeze_frame_endpoint(current_user):
     body = request.get_json(silent=True) or {}
     target_src = body.get('srcFilename') or body.get('filename')
@@ -3967,6 +6053,7 @@ def create_freeze_frame_endpoint(current_user):
 
 @app.route('/estimate-depth-mask', methods=['POST'])
 @token_required
+@private_workspace_required
 def estimate_depth_mask_endpoint(current_user):
     """Return foreground & inverse background alpha masks + depth map for flicker-free Text-Behind-Person & Studio Blur preview."""
     import base64
@@ -4218,6 +6305,7 @@ def _ensure_template_video(template_id):
 
 @app.route('/templates/<template_id>/asset', methods=['GET', 'POST'])
 @token_required
+@private_workspace_required
 def get_template_video_asset(current_user, template_id):
     safe_id = re.sub(r'[^a-zA-Z0-9_]', '', template_id or '')
     fname = _ensure_template_video(safe_id)
@@ -4235,6 +6323,7 @@ def get_template_video_asset(current_user, template_id):
 
 @app.route('/upload-bg-music', methods=['POST'])
 @token_required
+@private_workspace_required
 def upload_bg_music(current_user):
     if 'audio' not in request.files:
         return jsonify({'error': 'No audio file provided'}), 400
@@ -4253,6 +6342,7 @@ def upload_bg_music(current_user):
 
 @app.route('/clip-project/<path:filename>', methods=['GET'])
 @token_required
+@private_workspace_required
 def get_clip_project(current_user, filename):
     safe_name, full_path = _resolve_static_clip_path(filename)
     if not safe_name or not os.path.exists(full_path):
@@ -4321,6 +6411,7 @@ def get_clip_project(current_user, filename):
 
 @app.route('/transcribe-clip', methods=['POST'])
 @token_required
+@private_workspace_required
 def transcribe_clip_endpoint(current_user):
     body = request.get_json(silent=True) or {}
     safe_name, full_path = _resolve_static_clip_path(body.get('filename'))
@@ -4356,6 +6447,7 @@ def transcribe_clip_endpoint(current_user):
 
 @app.route('/render-clip', methods=['POST'])
 @token_required
+@private_workspace_required
 def render_clip_endpoint(current_user):
     body = request.get_json(silent=True) or {}
     safe_name, base_path = _resolve_static_clip_path(body.get('filename'))
@@ -4788,6 +6880,7 @@ def _read_3d_source_image():
 
 @app.route('/estimate-depth-map', methods=['POST'])
 @token_required
+@private_workspace_required
 def estimate_depth_map_endpoint(current_user):
     """Return a compact grayscale depth heightmap data URL + AI engine badge for interactive 3D preview."""
     import base64
@@ -4823,6 +6916,7 @@ def estimate_depth_map_endpoint(current_user):
 
 @app.route('/generate-3d-frame', methods=['POST'])
 @token_required
+@private_workspace_required
 @rate_limit(max_calls=20, window_seconds=60)
 def generate_3d_frame_endpoint(current_user):
     """Convert a selected clip frame or uploaded studio image into a Layered 3D Camera Sweep MP4."""
@@ -4890,6 +6984,7 @@ def generate_3d_frame_endpoint(current_user):
 
 @app.route('/detect-silences', methods=['POST'])
 @token_required
+@private_workspace_required
 def detect_silences_endpoint(current_user):
     body = request.get_json(silent=True) or {}
     safe_name, base_path = _resolve_static_clip_path(body.get('srcFilename') or body.get('filename'))
@@ -4912,6 +7007,7 @@ def detect_silences_endpoint(current_user):
 
 @app.route('/generate-thumbnail', methods=['POST'])
 @token_required
+@private_workspace_required
 def generate_thumbnail_endpoint(current_user):
     body = request.get_json(silent=True) or {}
     safe_name, base_path = _resolve_static_clip_path(body.get('srcFilename') or body.get('filename'))
@@ -4948,6 +7044,7 @@ def generate_thumbnail_endpoint(current_user):
 
 @app.route('/save-thumbnail-image', methods=['POST'])
 @token_required
+@private_workspace_required
 def save_thumbnail_image_endpoint(current_user):
     """Persist a custom high-res JPG/PNG exported from the A-to-Z Thumbnail Creator."""
     import base64
@@ -5121,6 +7218,7 @@ def _remove_image_background(
 
 @app.route('/remove-background', methods=['POST'])
 @token_required
+@private_workspace_required
 def remove_background_endpoint(current_user):
     """Remove or replace background on any uploaded image or clip video frame."""
     import base64
@@ -5173,6 +7271,7 @@ def remove_background_endpoint(current_user):
 
 @app.route('/inpaint-object', methods=['POST'])
 @token_required
+@private_workspace_required
 def inpaint_object_endpoint(current_user):
     """Pure OpenCV Telea object removal using a base64 PNG mask drawn by user."""
     import base64
@@ -5209,6 +7308,7 @@ def inpaint_object_endpoint(current_user):
 
 @app.route('/enhance-image', methods=['POST'])
 @token_required
+@private_workspace_required
 def enhance_image_endpoint(current_user):
     """Offline OpenCV Super Scale (2x/4x), Super Sharp, Remove Noise, and HDR local contrast."""
     import base64
@@ -5495,17 +7595,20 @@ def _apply_voice_template_dsp(in_audio_path, out_wav_path, template_id='podcast_
 
 
 @app.route('/voice-templates', methods=['GET'])
+@private_workspace_required
 def list_voice_templates():
     return jsonify({'success': True, 'templates': VOICE_TEMPLATES})
 
 
 @app.route('/voice-system-voices', methods=['GET'])
+@private_workspace_required
 def list_system_voices_endpoint():
     return jsonify({'success': True, 'voices': _list_system_voices()})
 
 
 @app.route('/convert-voice', methods=['POST'])
 @token_required
+@private_workspace_required
 @rate_limit(max_calls=30, window_seconds=60)
 def convert_voice_endpoint(current_user):
     """Scenario 1: Recorded Audio Upload/Mic -> Fixed Voice Template; Scenario 2: Text -> Offline SAPI5 -> Fixed Voice Template."""
@@ -5589,6 +7692,7 @@ def convert_voice_endpoint(current_user):
 
 @app.route('/brand-kits', methods=['GET', 'POST'])
 @token_required
+@private_workspace_required
 def brand_kits_endpoint(current_user):
     conn = None
     try:
@@ -5626,6 +7730,7 @@ def brand_kits_endpoint(current_user):
 
 @app.route('/brand-kits/<kit_id>', methods=['DELETE'])
 @token_required
+@private_workspace_required
 def delete_brand_kit_endpoint(current_user, kit_id):
     conn = None
     try:
@@ -5648,26 +7753,99 @@ def health_check():
     return jsonify({"status": "healthy", "timestamp": datetime.now().isoformat()})
 
 
+def _revoke_token_jti(conn, jti: str, user_email: str, token_type: str, expires_at: float):
+    if not jti:
+        return
+    now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO revoked_tokens (jti, user_email, token_type, expires_at, revoked_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (jti, (user_email or '').strip().lower(), token_type or 'access', float(expires_at or (time.time() + 3600)), now_iso),
+    )
+
+
+def _send_verification_email_smtp(to_email: str, code: str) -> bool:
+    """Send 6-digit verification code via configured SMTP server; returns True only on actual delivery."""
+    smtp_host = (os.getenv('SMTP_HOST') or '').strip()
+    smtp_user = (os.getenv('SMTP_USER') or '').strip()
+    smtp_pass = (os.getenv('SMTP_PASS') or '').strip()
+    if not (smtp_host and smtp_user and smtp_pass):
+        return False
+    import smtplib
+    from email.message import EmailMessage
+    smtp_port = int(os.getenv('SMTP_PORT') or 587)
+    smtp_from = (os.getenv('SMTP_FROM') or smtp_user).strip()
+    msg = EmailMessage()
+    msg['Subject'] = 'EditorsHall Email Verification Code'
+    msg['From'] = smtp_from
+    msg['To'] = to_email
+    msg.set_content(
+        f"Your EditorsHall verification code is: {code}\n\n"
+        "This code expires in 15 minutes. If you did not request this, you can safely ignore this email."
+    )
+    if smtp_port == 465:
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server_smtp:
+            server_smtp.login(smtp_user, smtp_pass)
+            server_smtp.send_message(msg)
+    else:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server_smtp:
+            server_smtp.starttls()
+            server_smtp.login(smtp_user, smtp_pass)
+            server_smtp.send_message(msg)
+    return True
+
+
 # --- Registration Endpoint ---
 @app.route('/register', methods=['POST'])
 @rate_limit(max_calls=15, window_seconds=60)
 def register():
     data = request.get_json(silent=True) or {}
-    email = (data.get('email') or '').strip().lower()
+    email = (data.get('email') or '').strip().lower()[:180]
     password = data.get('password')
-    if not email or not password:
+    full_name = (data.get('name') or data.get('full_name') or '').strip()[:120]
+    if not email or not isinstance(password, str) or not password:
         return jsonify({'error': 'Email and password required'}), 400
-    if len(password) < 6:
-        return jsonify({'error': 'Password must be at least 6 characters'}), 400
+    if not _EMAIL_RE.match(email):
+        return jsonify({'error': 'Please enter a valid email address'}), 400
+    if len(password.strip()) < 6 or len(password) > 128:
+        return jsonify({'error': 'Password must be between 6 and 128 characters'}), 400
+
     password_hash = generate_password_hash(password)
+    user_id = f"usr_{uuid.uuid4().hex[:12]}"
+    now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
     conn = None
     try:
         conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("INSERT INTO users (email, password_hash) VALUES (?, ?)", (email, password_hash))
+        existing = conn.execute(
+            "SELECT id FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1",
+            (email,),
+        ).fetchone()
+        if existing:
+            return jsonify({'error': 'Email already registered'}), 409
+
+        conn.execute(
+            """
+            INSERT INTO users (
+                user_id, email, full_name, password_hash, plan, clips_generated,
+                account_status, email_verified, email_verified_at, created_at, last_login_at, last_activity_at
+            ) VALUES (?, ?, ?, ?, 'free', 0, 'Active', 0, NULL, ?, NULL, ?)
+            """,
+            (user_id, email, full_name, password_hash, now_iso, now_iso),
+        )
         conn.commit()
-        print(f"✅ Registered user: {email}")
-        return jsonify({'success': True, 'message': 'User registered successfully'})
+        print(f"✅ Registered user: {email} ({user_id})")
+        return jsonify({
+            'success': True,
+            'message': 'User registered successfully',
+            'user_id': user_id,
+            'email': email,
+            'full_name': full_name,
+            'account_status': 'Active',
+            'email_verified': False,
+        })
     except sqlite3.IntegrityError:
         if conn:
             conn.rollback()
@@ -5685,24 +7863,38 @@ def register():
 
 # --- Login Endpoint ---
 # JWT Token Configuration
-ACCESS_TOKEN_EXPIRY = 60*60*24  # 24 hours in seconds
-REFRESH_TOKEN_EXPIRY = 60*60*24*7  # 7 days in seconds
+ACCESS_TOKEN_EXPIRY = 60 * 60 * 24  # 24 hours in seconds
+REFRESH_TOKEN_EXPIRY = 60 * 60 * 24 * 7  # 7 days in seconds
 
-def generate_tokens(email):
-    """Generate both access and refresh tokens"""
-    access_token = jwt.encode({
-        'email': email, 
-        'exp': datetime.utcnow().timestamp() + ACCESS_TOKEN_EXPIRY,
-        'token_type': 'access'
-    }, app.config['SECRET_KEY'], algorithm="HS256")
-    
-    refresh_token = jwt.encode({
-        'email': email, 
-        'exp': datetime.utcnow().timestamp() + REFRESH_TOKEN_EXPIRY,
-        'token_type': 'refresh'
-    }, app.config['SECRET_KEY'], algorithm="HS256")
-    
+
+def generate_tokens(email, user_id=None, token_version=1):
+    """Generate both access and refresh tokens with unique jti and token_version claims."""
+    now_ts = datetime.now(timezone.utc).timestamp()
+    email_key = (email or '').strip().lower()
+    tv_int = int(token_version or 1)
+    access_payload = {
+        'email': email_key,
+        'tv': tv_int,
+        'iat': now_ts,
+        'exp': now_ts + ACCESS_TOKEN_EXPIRY,
+        'token_type': 'access',
+        'jti': uuid.uuid4().hex,
+    }
+    refresh_payload = {
+        'email': email_key,
+        'tv': tv_int,
+        'iat': now_ts,
+        'exp': now_ts + REFRESH_TOKEN_EXPIRY,
+        'token_type': 'refresh',
+        'jti': uuid.uuid4().hex,
+    }
+    if user_id:
+        access_payload['user_id'] = user_id
+        refresh_payload['user_id'] = user_id
+    access_token = jwt.encode(access_payload, app.config['SECRET_KEY'], algorithm="HS256")
+    refresh_token = jwt.encode(refresh_payload, app.config['SECRET_KEY'], algorithm="HS256")
     return access_token, refresh_token
+
 
 @app.route('/login', methods=['POST'])
 @rate_limit(max_calls=20, window_seconds=60)
@@ -5710,27 +7902,61 @@ def login():
     data = request.get_json(silent=True) or {}
     email = (data.get('email') or '').strip().lower()
     password = data.get('password')
-    if not email or not password:
+    if not email or not isinstance(password, str) or not password:
         return jsonify({'error': 'Email and password required'}), 400
     conn = None
     try:
         conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("SELECT password_hash FROM users WHERE LOWER(email) = ?", (email,))
-        row = c.fetchone()
-        if row and check_password_hash(row[0], password):
-            # Generate both tokens
-            access_token, refresh_token = generate_tokens(email)
-            print(f"✅ Login success: {email}")
-            return jsonify({
-                'success': True, 
-                'message': 'Login successful', 
-                'access_token': access_token,
-                'refresh_token': refresh_token
-            })
-        else:
+        row = conn.execute(
+            """
+            SELECT id, user_id, email, full_name, password_hash, plan, account_status, email_verified,
+                   COALESCE(token_version, 1) AS token_version
+            FROM users
+            WHERE LOWER(TRIM(email)) = ?
+            LIMIT 1
+            """,
+            (email,),
+        ).fetchone()
+        if not row or not check_password_hash(row['password_hash'], password):
             print(f"❌ Login failed: Invalid credentials for {email}")
             return jsonify({'error': 'Invalid credentials'}), 401
+
+        acct_status = (row['account_status'] or 'Active').strip()
+        if acct_status.lower() == 'suspended':
+            return jsonify({
+                'error': 'Your account has been suspended. Please contact support.',
+                'code': 'ACCOUNT_SUSPENDED',
+            }), 403
+
+        uid = row['user_id']
+        if not uid:
+            uid = f"usr_{uuid.uuid4().hex[:12]}"
+            conn.execute("UPDATE users SET user_id = ? WHERE id = ?", (uid, row['id']))
+
+        now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        conn.execute(
+            "UPDATE users SET last_login_at = ?, last_activity_at = ? WHERE id = ?",
+            (now_iso, now_iso, row['id']),
+        )
+        conn.commit()
+
+        access_token, refresh_token = generate_tokens(row['email'], uid, token_version=row['token_version'])
+        print(f"✅ Login success: {row['email']}")
+        resp = jsonify({
+            'success': True,
+            'message': 'Login successful',
+            'access_token': access_token,
+            'refresh_token': refresh_token,
+            'user': {
+                'user_id': uid,
+                'email': row['email'],
+                'full_name': row['full_name'] or '',
+                'account_status': acct_status,
+                'email_verified': bool(row['email_verified']),
+                'plan': (row['plan'] or 'free').lower(),
+            },
+        })
+        return _attach_access_cookie(resp, access_token)
     except Exception as e:
         print(f"❌ Login error: {e}")
         return jsonify({'error': 'Login failed'}), 500
@@ -5739,62 +7965,93 @@ def login():
             conn.close()
 
 
-@app.route('/demo-login', methods=['POST'])
-@rate_limit(max_calls=30, window_seconds=60)
-def demo_login():
-    """Authenticate instantly into the local demo creator account while preserving full JWT/SQLite auth."""
-    demo_email = "demodemo@gmail.com"
+# Demo login endpoint removed for production security: users authenticate via /register and /login.
+
+
+@app.route('/logout', methods=['POST'])
+def logout():
+    """Revoke active access and refresh JWTs server-side and clear access session cookie."""
+    data = request.get_json(silent=True) or {}
+    tokens_to_revoke = []
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        tokens_to_revoke.append(auth_header.split(' ', 1)[1].strip())
+    if request.cookies.get(ACCESS_COOKIE_NAME):
+        tokens_to_revoke.append(request.cookies.get(ACCESS_COOKIE_NAME, '').strip())
+    if data.get('refresh_token'):
+        tokens_to_revoke.append(str(data.get('refresh_token')).strip())
+
     conn = None
     try:
         conn = get_db_connection()
-        row = conn.execute("SELECT email FROM users WHERE LOWER(email) = ?", (demo_email,)).fetchone()
-        if not row:
-            pw_hash = generate_password_hash(secrets.token_hex(16))
-            conn.execute(
-                "INSERT INTO users (email, password_hash, plan, clips_generated) VALUES (?, ?, 'free', 0)",
-                (demo_email, pw_hash),
-            )
-            conn.commit()
-        access_token, refresh_token = generate_tokens(demo_email)
-        return jsonify({
-            'success': True,
-            'message': 'Demo login successful',
-            'email': demo_email,
-            'access_token': access_token,
-            'refresh_token': refresh_token,
-        })
-    except Exception as e:
-        print(f"❌ Demo login error: {e}")
-        return jsonify({'error': 'Demo login failed'}), 500
+        conn.execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (time.time(),))
+        for tok in tokens_to_revoke:
+            if not tok:
+                continue
+            try:
+                payload = jwt.decode(
+                    tok,
+                    app.config['SECRET_KEY'],
+                    algorithms=["HS256"],
+                    options={"verify_exp": False},
+                )
+                _revoke_token_jti(
+                    conn,
+                    payload.get('jti'),
+                    payload.get('email'),
+                    payload.get('token_type'),
+                    payload.get('exp'),
+                )
+            except Exception:
+                continue
+        conn.commit()
     finally:
         if conn:
             conn.close()
+    resp = jsonify({'success': True, 'message': 'Logged out successfully'})
+    return _clear_access_cookie(resp)
 
 
 @app.route('/forgot-password', methods=['POST'])
-@rate_limit(max_calls=10, window_seconds=60)
+@rate_limit(max_calls=5, window_seconds=300)
 def forgot_password():
     data = request.get_json(silent=True) or {}
     email = (data.get('email') or '').strip().lower()
-    if not email:
-        return jsonify({'error': 'Email is required'}), 400
+    if not email or not _EMAIL_RE.match(email):
+        return jsonify({'error': 'Valid email is required'}), 400
     conn = None
     try:
         conn = get_db_connection()
         c = conn.cursor()
-        user = c.execute("SELECT id FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+        user = c.execute(
+            "SELECT id, account_status FROM users WHERE LOWER(TRIM(email)) = ?",
+            (email,),
+        ).fetchone()
         if not user:
             return jsonify({'error': 'No account found for this email'}), 404
+        if (user['account_status'] or 'Active').strip().lower() == 'suspended':
+            return jsonify({
+                'error': 'Your account has been suspended. Please contact support.',
+                'code': 'ACCOUNT_SUSPENDED',
+            }), 403
+        # Invalidate any prior unused reset codes for this email
+        c.execute("UPDATE password_resets SET used = 1 WHERE LOWER(email) = ? AND used = 0", (email,))
         code = f"{secrets.randbelow(900000) + 100000}"
         expires_at = time.time() + 900  # 15 minutes
-        c.execute("INSERT INTO password_resets (email, code, expires_at) VALUES (?, ?, ?)", (email, code, expires_at))
+        c.execute(
+            "INSERT INTO password_resets (email, code, code_hash, expires_at, used, failed_attempts) VALUES (?, '***', ?, ?, 0, 0)",
+            (email, generate_password_hash(code), expires_at),
+        )
         conn.commit()
-        print(f"🔐 Password reset code for {email}: {code}")
-        return jsonify({
+        delivered = _send_verification_email_smtp(email, code)
+        allow_dev_reset = os.getenv('ALLOW_DEV_RESET_CODE', os.getenv('ALLOW_DEV_EMAIL_CODE', 'false')).lower() == 'true'
+        resp = {
             'success': True,
-            'message': 'Reset code generated (valid for 15 minutes).',
-            'dev_code': code
-        })
+            'message': 'Reset code sent (valid for 15 minutes).' if delivered else 'Reset code generated (valid for 15 minutes).',
+        }
+        if allow_dev_reset and not delivered:
+            resp['dev_code'] = code
+        return jsonify(resp)
     except Exception as e:
         if conn:
             conn.rollback()
@@ -5805,26 +8062,77 @@ def forgot_password():
 
 
 @app.route('/reset-password', methods=['POST'])
-@rate_limit(max_calls=10, window_seconds=60)
+@rate_limit(max_calls=10, window_seconds=300)
 def reset_password():
     data = request.get_json(silent=True) or {}
     email = (data.get('email') or '').strip().lower()
     code = (data.get('code') or '').strip()
     new_password = data.get('new_password') or ''
-    if not email or not code or len(new_password) < 6:
-        return jsonify({'error': 'Email, reset code, and password (min 6 chars) are required'}), 400
+    if not email or not code or not isinstance(new_password, str) or len(new_password.strip()) < 6 or len(new_password) > 128:
+        return jsonify({'error': 'Email, reset code, and password (6-128 chars) are required'}), 400
     conn = None
     try:
         conn = get_db_connection()
+        conn.execute("BEGIN IMMEDIATE")
         c = conn.cursor()
-        row = c.execute(
-            "SELECT id, expires_at, used FROM password_resets WHERE LOWER(email) = ? AND code = ? ORDER BY id DESC LIMIT 1",
-            (email, code),
+        user = c.execute(
+            "SELECT id, account_status FROM users WHERE LOWER(TRIM(email)) = ?",
+            (email,),
         ).fetchone()
-        if not row or row['used'] or time.time() > float(row['expires_at']):
-            return jsonify({'error': 'Invalid or expired reset code'}), 400
-        c.execute("UPDATE users SET password_hash = ? WHERE LOWER(email) = ?", (generate_password_hash(new_password), email))
-        c.execute("UPDATE password_resets SET used = 1 WHERE id = ?", (row['id'],))
+        if not user:
+            conn.rollback()
+            return jsonify({'error': 'Account not found'}), 404
+        if (user['account_status'] or 'Active').strip().lower() == 'suspended':
+            conn.rollback()
+            return jsonify({
+                'error': 'Your account has been suspended. Please contact support.',
+                'code': 'ACCOUNT_SUSPENDED',
+            }), 403
+        row = c.execute(
+            "SELECT id, code, code_hash, expires_at, used, COALESCE(failed_attempts, 0) AS failed_attempts FROM password_resets WHERE LOWER(email) = ? ORDER BY id DESC LIMIT 1",
+            (email,),
+        ).fetchone()
+        if not row or row['used']:
+            conn.rollback()
+            return jsonify({'error': 'Invalid, used, or expired reset code'}), 400
+        if time.time() > float(row['expires_at']):
+            c.execute("UPDATE password_resets SET used = 1 WHERE id = ?", (row['id'],))
+            conn.commit()
+            return jsonify({'error': 'Reset code has expired. Please request a new code.'}), 400
+
+        if int(row['failed_attempts'] or 0) >= 5:
+            c.execute("UPDATE password_resets SET used = 1 WHERE id = ?", (row['id'],))
+            conn.commit()
+            return jsonify({'error': 'Too many invalid reset attempts. Please request a new code.'}), 429
+
+        code_matches = False
+        if row['code_hash']:
+            code_matches = check_password_hash(row['code_hash'], code)
+        elif row['code'] and row['code'] != '***':
+            code_matches = hmac.compare_digest(str(row['code']), code)
+
+        if not code_matches:
+            next_fails = int(row['failed_attempts'] or 0) + 1
+            lock_used = 1 if next_fails >= 5 else 0
+            c.execute(
+                "UPDATE password_resets SET failed_attempts = ?, used = ? WHERE id = ?",
+                (next_fails, lock_used, row['id']),
+            )
+            conn.commit()
+            if lock_used:
+                return jsonify({'error': 'Too many invalid reset attempts. Please request a new code.'}), 429
+            return jsonify({'error': 'Invalid reset code'}), 400
+
+        now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        # Single-use guard + increment token_version so compromised prior sessions are invalidated immediately
+        upd_pr = c.execute("UPDATE password_resets SET used = 1 WHERE id = ? AND used = 0", (row['id'],))
+        if upd_pr.rowcount == 0:
+            conn.rollback()
+            return jsonify({'error': 'Reset code has already been used.'}), 400
+        c.execute(
+            "UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1, last_activity_at = ? WHERE id = ?",
+            (generate_password_hash(new_password), now_iso, user['id']),
+        )
         conn.commit()
         return jsonify({'success': True, 'message': 'Password updated successfully. Please log in.'})
     except Exception as e:
@@ -5836,35 +8144,184 @@ def reset_password():
             conn.close()
 
 
+@app.route('/auth/send-verification-code', methods=['POST'])
+@token_required
+@rate_limit(max_calls=5, window_seconds=300)
+def send_email_verification_code(current_user):
+    """Send a 6-digit verification code to the authenticated account's email when SMTP is configured."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        user_row = _resolve_authenticated_user(conn, current_user)
+        if not user_row:
+            return jsonify({'error': 'Account not found'}), 404
+        if bool(user_row['email_verified']):
+            return jsonify({'success': True, 'already_verified': True, 'email_verified': True})
+
+        code = f"{secrets.randbelow(900000) + 100000}"
+        delivered = _send_verification_email_smtp(user_row['email'], code)
+        allow_dev_code = os.getenv('ALLOW_DEV_EMAIL_CODE', 'false').lower() == 'true'
+        if not delivered and not allow_dev_code:
+            return jsonify({
+                'success': False,
+                'email_verification_available': False,
+                'error': 'Email delivery service (SMTP) is not configured on this server. Your email remains Unverified.',
+            }), 503
+
+        now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        # Invalidate prior unverified codes for this user
+        conn.execute(
+            "UPDATE email_verifications SET verified = -1 WHERE LOWER(user_email) = ? AND verified = 0",
+            (user_row['email'].lower(),),
+        )
+        conn.execute(
+            """
+            INSERT INTO email_verifications (user_email, code_hash, expires_at, verified, failed_attempts, created_at)
+            VALUES (?, ?, ?, 0, 0, ?)
+            """,
+            (user_row['email'].lower(), generate_password_hash(code), time.time() + 900, now_iso),
+        )
+        conn.commit()
+        resp = {
+            'success': True,
+            'message': 'Verification code sent to your registered email (valid 15 minutes).' if delivered else 'Development verification code generated.',
+            'email_verified': False,
+        }
+        if allow_dev_code and not delivered:
+            resp['dev_code'] = code
+        return jsonify(resp)
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        return jsonify({'error': f'Failed to initiate email verification: {str(exc)}'}), 500
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/auth/verify-email', methods=['POST'])
+@token_required
+@rate_limit(max_calls=10, window_seconds=300)
+def verify_email_code(current_user):
+    """Confirm 6-digit email verification code for the authenticated account with attempt lockout."""
+    data = request.get_json(silent=True) or {}
+    code = (data.get('code') or '').strip()
+    if not code or len(code) != 6 or not code.isdigit():
+        return jsonify({'error': 'A valid 6-digit verification code is required'}), 400
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("BEGIN IMMEDIATE")
+        user_row = _resolve_authenticated_user(conn, current_user)
+        if not user_row:
+            conn.rollback()
+            return jsonify({'error': 'Account not found'}), 404
+        if bool(user_row['email_verified']):
+            conn.rollback()
+            return jsonify({'success': True, 'email_verified': True, 'email_verified_at': user_row['email_verified_at']})
+
+        vrow = conn.execute(
+            """
+            SELECT id, code_hash, expires_at, verified, COALESCE(failed_attempts, 0) AS failed_attempts
+            FROM email_verifications
+            WHERE LOWER(user_email) = ? AND verified = 0
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (user_row['email'].lower(),),
+        ).fetchone()
+        if not vrow:
+            conn.rollback()
+            return jsonify({'error': 'No active verification code found. Please request a new code.'}), 400
+        if time.time() > float(vrow['expires_at']):
+            conn.execute("UPDATE email_verifications SET verified = -1 WHERE id = ?", (vrow['id'],))
+            conn.commit()
+            return jsonify({'error': 'Verification code expired. Please request a new code.'}), 400
+
+        if int(vrow['failed_attempts'] or 0) >= 5:
+            conn.execute("UPDATE email_verifications SET verified = -1 WHERE id = ?", (vrow['id'],))
+            conn.commit()
+            return jsonify({'error': 'Too many invalid verification attempts. Please request a new code.'}), 429
+
+        if not check_password_hash(vrow['code_hash'], code):
+            next_fails = int(vrow['failed_attempts'] or 0) + 1
+            expired_flag = -1 if next_fails >= 5 else 0
+            conn.execute(
+                "UPDATE email_verifications SET failed_attempts = ?, verified = ? WHERE id = ?",
+                (next_fails, expired_flag, vrow['id']),
+            )
+            conn.commit()
+            if expired_flag == -1:
+                return jsonify({'error': 'Too many invalid verification attempts. Please request a new code.'}), 429
+            return jsonify({'error': 'Invalid verification code'}), 400
+
+        now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        upd_ev = conn.execute("UPDATE email_verifications SET verified = 1 WHERE id = ? AND verified = 0", (vrow['id'],))
+        if upd_ev.rowcount == 0:
+            conn.rollback()
+            return jsonify({'error': 'Verification code already used.'}), 400
+        conn.execute(
+            "UPDATE users SET email_verified = 1, email_verified_at = ?, last_activity_at = ? WHERE id = ?",
+            (now_iso, now_iso, user_row['id']),
+        )
+        conn.commit()
+        return jsonify({
+            'success': True,
+            'email_verified': True,
+            'email_verified_at': now_iso,
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
 @app.route('/auth/me', methods=['GET'])
 @token_required
 def auth_me(current_user):
-    _, plan, used, limit = _check_user_quota(current_user)
-    return jsonify({
-        'email': current_user,
-        'plan': plan,
-        'clips_generated': used,
-        'quota_limit': limit,
-    })
+    conn = None
+    try:
+        conn = get_db_connection()
+        user_row = _resolve_authenticated_user(conn, current_user)
+        if not user_row:
+            return jsonify({'error': 'Account not found'}), 404
+        q = _compute_user_daily_quota(conn, user_row['email'])
+        return jsonify({
+            'user_id': user_row['user_id'],
+            'email': user_row['email'],
+            'full_name': user_row['full_name'] or '',
+            'account_status': user_row['account_status'] or 'Active',
+            'email_verified': bool(user_row['email_verified']),
+            'email_verified_at': user_row['email_verified_at'],
+            'created_at': user_row['created_at'],
+            'last_login_at': user_row['last_login_at'],
+            'last_activity_at': user_row['last_activity_at'],
+            'plan': q['plan'],
+            'daily_limit': q['daily_limit'],
+            'daily_used': q['daily_used'],
+            'daily_consumed': q['daily_consumed'],
+            'daily_reserved': q['daily_reserved'],
+            'daily_remaining': q['daily_remaining'],
+            'day_number': q['day_number'],
+            'quota_date_ist': q['quota_date_ist'],
+            'next_reset_ist': q['next_reset_ist'],
+            'clips_generated': q['daily_used'],
+            'lifetime_generations': q['clips_generated'],
+            'quota_limit': q['daily_limit'],
+        })
+    finally:
+        if conn:
+            conn.close()
 
 
 @app.route('/upgrade-plan', methods=['POST'])
 @token_required
+@private_workspace_required
 def upgrade_plan(current_user):
-    body = request.get_json(silent=True) or {}
-    target_plan = (body.get('plan') or 'pro').strip().lower()
-    if target_plan not in PLAN_QUOTAS:
-        return jsonify({'error': 'Invalid plan'}), 400
-    conn = None
-    try:
-        conn = get_db_connection()
-        conn.execute("UPDATE users SET plan = ? WHERE LOWER(email) = ?", (target_plan, current_user.lower()))
-        conn.commit()
-        _, plan, used, limit = _check_user_quota(current_user)
-        return jsonify({'success': True, 'plan': plan, 'clips_generated': used, 'quota_limit': limit})
-    finally:
-        if conn:
-            conn.close()
+    """Disabled during public waitlist phase: paid plans cannot be self-granted."""
+    return jsonify({
+        'error': 'Paid plan upgrades are coming soon. Please register your interest on the Pro Waitlist.',
+        'code': 'PRO_COMING_SOON',
+    }), 403
 
 
 @app.route('/my-clips', methods=['GET'])
@@ -5936,6 +8393,7 @@ def list_ai_models():
 
 @app.route('/trends/live', methods=['POST'])
 @token_required
+@private_workspace_required
 @rate_limit(max_calls=20, window_seconds=60)
 def live_trends_preview(current_user):
     body = request.get_json(silent=True) or {}
@@ -5961,6 +8419,7 @@ def live_trends_preview(current_user):
 
 @app.route('/generate-metadata', methods=['POST'])
 @token_required
+@private_workspace_required
 @rate_limit(max_calls=30, window_seconds=60)
 def regenerate_clip_metadata(current_user):
     body = request.get_json(silent=True) or {}
@@ -6055,6 +8514,7 @@ def regenerate_clip_metadata(current_user):
 
 @app.route('/clips/<clip_id>/metadata', methods=['PATCH'])
 @token_required
+@private_workspace_required
 def update_clip_metadata(current_user, clip_id):
     body = request.get_json(silent=True) or {}
     conn = None
@@ -6156,28 +8616,1526 @@ def delete_clip(current_user, clip_id):
         if conn:
             conn.close()
         
+@app.route('/private-workspace/login', methods=['POST'])
+@token_required
+@rate_limit(max_calls=5, window_seconds=60)
+def private_workspace_login(current_user):
+    """Authenticate internal developer access to the Private Workspace using server-side password hash."""
+    data = request.get_json(silent=True) or {}
+    password = data.get('password') or ''
+    if not PRIVATE_WORKSPACE_PASSWORD_HASH and not PRIVATE_WORKSPACE_PASSWORD_ENV:
+        return jsonify({'error': 'Private workspace credential is not configured on server.'}), 503
+    if not _verify_private_workspace_password(password):
+        return jsonify({'error': 'Incorrect private workspace password.'}), 401
+
+    priv_token = jwt.encode(
+        {
+            'email': current_user,
+            'private_workspace': True,
+            'token_type': 'private_access',
+            'exp': time.time() + PRIVATE_SESSION_EXPIRY,
+        },
+        app.config['SECRET_KEY'],
+        algorithm="HS256",
+    )
+    resp = jsonify({
+        'success': True,
+        'authorized': True,
+        'private_token': priv_token,
+        'expires_in': PRIVATE_SESSION_EXPIRY,
+    })
+    is_https = request.is_secure or request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
+    resp.set_cookie(
+        PRIVATE_COOKIE_NAME,
+        priv_token,
+        max_age=PRIVATE_SESSION_EXPIRY,
+        httponly=True,
+        samesite='Lax',
+        secure=is_https,
+    )
+    return resp
+
+
+@app.route('/private-workspace/status', methods=['GET'])
+@token_required
+def private_workspace_status(current_user):
+    return jsonify({'authorized': _is_private_workspace_authorized()})
+
+
+@app.route('/private-workspace/logout', methods=['POST'])
+def private_workspace_logout():
+    resp = jsonify({'success': True, 'authorized': False})
+    resp.delete_cookie(PRIVATE_COOKIE_NAME)
+    return resp
+
+
+# --- Support Center, User Ratings & Private Support Management ---
+
+ALLOWED_SUPPORT_CATEGORIES = {
+    'Report a Bug',
+    'Caption Synchronization Issue',
+    'Incomplete Captions',
+    'Regeneration Problem',
+    'Video Upload Problem',
+    'Language or Transliteration Issue',
+    'Feature Request',
+    'General Feedback',
+    'Other',
+}
+ALLOWED_TICKET_STATUSES = {'New', 'In Progress', 'Awaiting Information', 'Resolved', 'Closed'}
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _resolve_support_attachment_path(filename):
+    safe_name = os.path.basename((filename or '').strip())
+    if not safe_name or safe_name != (filename or '').strip():
+        return None, None
+    full_path = os.path.abspath(os.path.join(SUPPORT_FOLDER, safe_name))
+    root = os.path.abspath(SUPPORT_FOLDER)
+    if not full_path.startswith(root + os.sep):
+        return None, None
+    return safe_name, full_path
+
+
+def _query_support_records(conn, args):
+    q = (args.get('q') or '').strip().lower()
+    category = (args.get('category') or '').strip()
+    status = (args.get('status') or '').strip()
+    date_from = (args.get('date_from') or '').strip()
+    date_to = (args.get('date_to') or '').strip()
+
+    where = []
+    params = []
+    if q:
+        like_q = f"%{q}%"
+        where.append("(LOWER(ticket_id) LIKE ? OR LOWER(name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(subject) LIKE ?)")
+        params.extend([like_q, like_q, like_q, like_q])
+    if category and category != 'All':
+        where.append("category = ?")
+        params.append(category)
+    if status and status != 'All':
+        where.append("status = ?")
+        params.append(status)
+    if date_from:
+        where.append("substr(created_at, 1, 10) >= ?")
+        params.append(date_from[:10])
+    if date_to:
+        where.append("substr(created_at, 1, 10) <= ?")
+        params.append(date_to[:10])
+
+    sql = "SELECT ticket_id, user_email, name, email, category, subject, message, rating, attachment_path, status, internal_notes, created_at, updated_at FROM support_tickets"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC"
+
+    ticket_rows = conn.execute(sql, tuple(params)).fetchall()
+    tickets = [dict(r) for r in ticket_rows]
+
+    r_where = []
+    r_params = []
+    if q:
+        like_q = f"%{q}%"
+        r_where.append("(LOWER(feedback_id) LIKE ? OR LOWER(COALESCE(name, '')) LIKE ? OR LOWER(COALESCE(email, '')) LIKE ?)")
+        r_params.extend([like_q, like_q, like_q])
+    if date_from:
+        r_where.append("substr(created_at, 1, 10) >= ?")
+        r_params.append(date_from[:10])
+    if date_to:
+        r_where.append("substr(created_at, 1, 10) <= ?")
+        r_params.append(date_to[:10])
+
+    r_sql = "SELECT feedback_id, user_email, name, email, rating, feedback_text, source, created_at FROM platform_ratings"
+    if r_where:
+        r_sql += " WHERE " + " AND ".join(r_where)
+    r_sql += " ORDER BY id DESC"
+    ratings = [dict(r) for r in conn.execute(r_sql, tuple(r_params)).fetchall()]
+
+    return tickets, ratings
+
+
+@app.route('/support/tickets', methods=['POST'])
+@token_required
+@rate_limit(max_calls=10, window_seconds=60)
+def submit_support_ticket(current_user):
+    """Create a persistent support ticket / complaint with validation, duplicate protection, and optional attachment."""
+    if not _is_runtime_setting_true('support_enabled', True):
+        return jsonify({'error': 'Support ticket submissions are temporarily paused by administrator settings.'}), 503
+    is_multipart = request.content_type and 'multipart/form-data' in request.content_type.lower()
+    data = request.form if is_multipart else (request.get_json(silent=True) or {})
+
+    name = (data.get('name') or '').strip()[:120]
+    email = (data.get('email') or '').strip().lower()[:180]
+    category = (data.get('category') or '').strip()
+    subject = (data.get('subject') or '').strip()[:200]
+    message = (data.get('message') or '').strip()[:6000]
+    consent_raw = str(data.get('consent') or '').strip().lower()
+    consent_ok = consent_raw in ('true', '1', 'yes', 'on')
+
+    if not name or len(name) < 2:
+        return jsonify({'error': 'Please enter your full name (at least 2 characters).'}), 400
+    if not email or not _EMAIL_RE.match(email):
+        return jsonify({'error': 'Please enter a valid email address.'}), 400
+    if category not in ALLOWED_SUPPORT_CATEGORIES:
+        return jsonify({'error': 'Please select a valid support category.'}), 400
+    if not subject or len(subject) < 3:
+        return jsonify({'error': 'Please enter a concise subject (at least 3 characters).'}), 400
+    if not message or len(message) < 10:
+        return jsonify({'error': 'Please describe your issue in detail (at least 10 characters).'}), 400
+    if not consent_ok:
+        return jsonify({'error': 'Consent is required before submitting your support request.'}), 400
+
+    rating_val = None
+    raw_rating = data.get('rating')
+    if raw_rating not in (None, '', 'null'):
+        try:
+            r_int = int(raw_rating)
+            if r_int < 1 or r_int > 5:
+                return jsonify({'error': 'Rating must be between 1 and 5 stars.'}), 400
+            rating_val = r_int
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Invalid rating value.'}), 400
+
+    # Optional validated screenshot / diagnostic attachment
+    saved_attachment_name = None
+    saved_attachment_disk_path = None
+    if is_multipart and 'attachment' in request.files:
+        f = request.files['attachment']
+        if f and f.filename:
+            ext = os.path.splitext(f.filename)[1].lower().lstrip('.')
+            if ext not in ALLOWED_SUPPORT_ATTACHMENT_EXTENSIONS:
+                return jsonify({'error': 'Unsupported attachment file type. Allowed: PNG, JPG, WEBP, GIF, PDF, TXT, LOG, JSON, MP4, MOV, WebM.'}), 400
+            f.stream.seek(0, os.SEEK_END)
+            f_size = f.stream.tell()
+            f.stream.seek(0)
+            if f_size <= 0:
+                return jsonify({'error': 'Attached file is empty.'}), 400
+            if f_size > MAX_SUPPORT_ATTACHMENT_BYTES:
+                return jsonify({'error': 'Attachment exceeds 15 MB limit.'}), 400
+            saved_attachment_name = f"att_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}.{ext}"
+            saved_attachment_disk_path = os.path.join(SUPPORT_FOLDER, saved_attachment_name)
+            f.save(saved_attachment_disk_path)
+
+    norm_dedup = f"{email}|{category}|{subject.lower()}|{re.sub(r'\\s+', ' ', message.lower())}"
+    dedup_hash = hashlib.sha256(norm_dedup.encode('utf-8')).hexdigest()
+    now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    recent_cutoff = (datetime.utcnow() - timedelta(minutes=10)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    ticket_id = f"EH-{datetime.utcnow().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        existing = conn.execute(
+            "SELECT ticket_id FROM support_tickets WHERE dedup_hash = ? AND created_at >= ? ORDER BY id DESC LIMIT 1",
+            (dedup_hash, recent_cutoff),
+        ).fetchone()
+        if existing:
+            if saved_attachment_disk_path and os.path.exists(saved_attachment_disk_path):
+                try:
+                    os.remove(saved_attachment_disk_path)
+                except OSError:
+                    pass
+            return jsonify({
+                'error': f"A duplicate support request was already submitted recently (Ticket {existing['ticket_id']}).",
+                'duplicate': True,
+                'ticket_id': existing['ticket_id'],
+            }), 409
+
+        conn.execute(
+            """
+            INSERT INTO support_tickets (
+                ticket_id, user_email, name, email, category, subject, message,
+                rating, attachment_path, status, internal_notes, consent_given,
+                dedup_hash, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'New', '', 1, ?, ?, ?)
+            """,
+            (
+                ticket_id,
+                current_user,
+                name,
+                email,
+                category,
+                subject,
+                message,
+                rating_val,
+                saved_attachment_name,
+                dedup_hash,
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.commit()
+        print(f"🎫 Support ticket created: {ticket_id} ({category})")
+        return jsonify({
+            'success': True,
+            'ticket_id': ticket_id,
+            'status': 'New',
+            'created_at': now_iso,
+        }), 201
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        if saved_attachment_disk_path and os.path.exists(saved_attachment_disk_path):
+            try:
+                os.remove(saved_attachment_disk_path)
+            except OSError:
+                pass
+        print(f"❌ Failed saving support ticket: {exc}")
+        return jsonify({'error': 'Failed to save support request. Please try again.'}), 500
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/support/ratings', methods=['POST'])
+@token_required
+@rate_limit(max_calls=15, window_seconds=60)
+def submit_platform_rating(current_user):
+    """Store standalone 5-star platform rating with optional written feedback without forcing a complaint."""
+    if not _is_runtime_setting_true('support_enabled', True):
+        return jsonify({'error': 'Feedback ratings are temporarily paused by administrator settings.'}), 503
+    data = request.get_json(silent=True) or {}
+    try:
+        rating_val = int(data.get('rating'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Please choose a rating between 1 and 5 stars.'}), 400
+    if rating_val < 1 or rating_val > 5:
+        return jsonify({'error': 'Rating must be between 1 and 5 stars.'}), 400
+
+    name = (data.get('name') or '').strip()[:120]
+    email = (data.get('email') or current_user or '').strip().lower()[:180]
+    feedback_text = (data.get('feedback_text') or '').strip()[:2000]
+    source = (data.get('source') or 'support_center').strip()
+    if source not in ('welcome_popup', 'support_center'):
+        source = 'support_center'
+
+    feedback_id = f"FB-{datetime.utcnow().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+    now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute(
+            """
+            INSERT INTO platform_ratings (feedback_id, user_email, name, email, rating, feedback_text, source, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (feedback_id, current_user, name, email, rating_val, feedback_text, source, now_iso),
+        )
+        conn.commit()
+        return jsonify({
+            'success': True,
+            'feedback_id': feedback_id,
+            'rating': rating_val,
+            'created_at': now_iso,
+        }), 201
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        print(f"❌ Failed saving rating: {exc}")
+        return jsonify({'error': 'Could not submit rating. Please try again.'}), 500
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/support/admin/tickets', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_list_support_tickets(current_user):
+    """Private admin endpoint returning filtered support tickets, standalone ratings & summary metrics."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        tickets, ratings = _query_support_records(conn, request.args)
+        all_ratings = [t['rating'] for t in tickets if t.get('rating')] + [r['rating'] for r in ratings if r.get('rating')]
+        avg_rating = round(sum(all_ratings) / len(all_ratings), 2) if all_ratings else None
+        status_counts = Counter(t.get('status', 'New') for t in tickets)
+        return jsonify({
+            'success': True,
+            'tickets': tickets,
+            'ratings': ratings,
+            'summary': {
+                'total_tickets': len(tickets),
+                'total_ratings': len(all_ratings),
+                'avg_rating': avg_rating,
+                'status_counts': dict(status_counts),
+            },
+        })
+    except Exception as exc:
+        print(f"❌ Admin support list error: {exc}")
+        return jsonify({'error': 'Failed to load support submissions'}), 500
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/support/admin/tickets/<ticket_id>', methods=['PATCH'])
+@token_required
+@private_workspace_required
+def admin_update_support_ticket(current_user, ticket_id):
+    """Private admin endpoint to update ticket status and internal notes."""
+    data = request.get_json(silent=True) or {}
+    new_status = data.get('status')
+    new_notes = data.get('internal_notes')
+
+    if new_status is not None and new_status not in ALLOWED_TICKET_STATUSES:
+        return jsonify({'error': 'Invalid status value.'}), 400
+
+    now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute("SELECT ticket_id, status, internal_notes FROM support_tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
+        if not row:
+            return jsonify({'error': 'Ticket not found'}), 404
+
+        final_status = new_status if new_status is not None else row['status']
+        final_notes = (str(new_notes)[:4000] if new_notes is not None else row['internal_notes'])
+
+        conn.execute(
+            "UPDATE support_tickets SET status = ?, internal_notes = ?, updated_at = ? WHERE ticket_id = ?",
+            (final_status, final_notes, now_iso, ticket_id),
+        )
+        conn.commit()
+        updated = conn.execute(
+            "SELECT ticket_id, user_email, name, email, category, subject, message, rating, attachment_path, status, internal_notes, created_at, updated_at FROM support_tickets WHERE ticket_id = ?",
+            (ticket_id,),
+        ).fetchone()
+        return jsonify({'success': True, 'ticket': dict(updated)})
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        print(f"❌ Admin update ticket error: {exc}")
+        return jsonify({'error': 'Failed to update ticket'}), 500
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/support/admin/attachment/<path:filename>', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_download_support_attachment(current_user, filename):
+    """Private admin endpoint to securely download/view a support ticket attachment."""
+    safe_name, full_path = _resolve_support_attachment_path(filename)
+    if not safe_name or not os.path.exists(full_path):
+        return jsonify({'error': 'Attachment not found'}), 404
+    return send_from_directory(SUPPORT_FOLDER, safe_name, as_attachment=True, download_name=safe_name)
+
+
+@app.route('/support/admin/export', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_export_support_tickets(current_user):
+    """Export filtered support tickets and user ratings as Excel (.xlsx) or CSV (.csv)."""
+    fmt = (request.args.get('format') or 'csv').strip().lower()
+    if fmt not in ('csv', 'xlsx'):
+        return jsonify({'error': 'Format must be csv or xlsx'}), 400
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        tickets, ratings = _query_support_records(conn, request.args)
+    finally:
+        if conn:
+            conn.close()
+
+    stamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+    if fmt == 'xlsx':
+        xlsx_bytes = build_support_xlsx_bytes(tickets, ratings)
+        return app.response_class(
+            xlsx_bytes,
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers={
+                'Content-Disposition': f'attachment; filename=editorshall_support_{stamp}.xlsx',
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    sio = io.StringIO()
+    writer = csv.writer(sio)
+    writer.writerow([
+        'Ticket ID', 'Name', 'Email', 'Category', 'Subject', 'Message',
+        'Rating', 'Attachment', 'Status', 'Internal Notes', 'Created At', 'Updated At',
+    ])
+    for t in tickets:
+        def _safe_csv_cell(v):
+            s = '' if v is None else str(v)
+            return ("'" + s) if (s and s[0] in ('=', '+', '-', '@')) else s
+
+        writer.writerow([
+            _safe_csv_cell(t.get('ticket_id')),
+            _safe_csv_cell(t.get('name')),
+            _safe_csv_cell(t.get('email')),
+            _safe_csv_cell(t.get('category')),
+            _safe_csv_cell(t.get('subject')),
+            _safe_csv_cell(t.get('message')),
+            t.get('rating') if t.get('rating') is not None else '',
+            _safe_csv_cell(t.get('attachment_path')),
+            _safe_csv_cell(t.get('status')),
+            _safe_csv_cell(t.get('internal_notes')),
+            _safe_csv_cell(t.get('created_at')),
+            _safe_csv_cell(t.get('updated_at')),
+        ])
+
+    csv_bytes = ('\ufeff' + sio.getvalue()).encode('utf-8')
+    return app.response_class(
+        csv_bytes,
+        mimetype='text/csv; charset=utf-8',
+        headers={
+            'Content-Disposition': f'attachment; filename=editorshall_support_{stamp}.csv',
+            'Cache-Control': 'no-store',
+        },
+    )
+
+
+ALLOWED_WAITLIST_STATUSES = {'Waiting', 'Contacted', 'Invited', 'Converted', 'Archived'}
+_WAITLIST_FORBIDDEN_PAYMENT_KEYS = {
+    'card_number', 'card', 'cvv', 'cvc', 'expiry', 'exp_month', 'exp_year',
+    'payment_method', 'stripe_token', 'billing_address', 'bank_account',
+}
+
+
+def _query_waitlist_records(conn, args):
+    clauses = []
+    params = []
+
+    q = (args.get('q') or '').strip()
+    if q:
+        like = f"%{q}%"
+        clauses.append("(waitlist_id LIKE ? OR LOWER(email) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?) OR LOWER(requested_features) LIKE LOWER(?) OR LOWER(feature_notes) LIKE LOWER(?))")
+        params.extend([like, like, like, like, like])
+
+    status = (args.get('status') or '').strip()
+    if status and status != 'All':
+        clauses.append("status = ?")
+        params.append(status)
+
+    date_from = (args.get('date_from') or '').strip()
+    if date_from:
+        clauses.append("created_at >= ?")
+        params.append(f"{date_from}T00:00:00Z")
+
+    date_to = (args.get('date_to') or '').strip()
+    if date_to:
+        clauses.append("created_at <= ?")
+        params.append(f"{date_to}T23:59:59Z")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT waitlist_id, user_id, email, name, requested_features, feature_notes,
+               source, consent_given, status, admin_notes, created_at, updated_at
+        FROM pro_waitlist {where_sql}
+        ORDER BY created_at DESC
+        """,
+        tuple(params),
+    ).fetchall()
+
+    entries = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item['requested_features'] = json.loads(item.get('requested_features') or '[]')
+        except Exception:
+            item['requested_features'] = []
+        item['consent_given'] = bool(item.get('consent_given', 1))
+        entries.append(item)
+    return entries
+
+
+@app.route('/waitlist/pro/status', methods=['GET'])
+@token_required
+def pro_waitlist_status(current_user):
+    """Return only the authenticated user's own Pro waitlist status."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        user_row = _resolve_authenticated_user(conn, current_user)
+        if not user_row:
+            return jsonify({'error': 'Account not found'}), 404
+        row = conn.execute(
+            """
+            SELECT waitlist_id, user_id, email, name, requested_features, feature_notes,
+                   source, consent_given, status, created_at, updated_at
+            FROM pro_waitlist
+            WHERE user_id = ? OR LOWER(TRIM(email)) = ?
+            LIMIT 1
+            """,
+            (user_row['user_id'] or '', user_row['email'].lower()),
+        ).fetchone()
+        if not row:
+            return jsonify({'registered': False, 'entry': None})
+        entry = dict(row)
+        try:
+            entry['requested_features'] = json.loads(entry.get('requested_features') or '[]')
+        except Exception:
+            entry['requested_features'] = []
+        entry['consent_given'] = bool(entry.get('consent_given', 1))
+        return jsonify({'registered': True, 'entry': entry})
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/waitlist/pro', methods=['POST'])
+@token_required
+@rate_limit(max_calls=10, window_seconds=60)
+def join_pro_waitlist(current_user):
+    """Register authenticated user's interest in upcoming Pro plans (never processes payments)."""
+    if not _is_runtime_setting_true('waitlist_enabled', True):
+        return jsonify({'error': 'Pro waitlist registration is temporarily paused by administrator settings.'}), 503
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid request payload'}), 400
+
+    # Reject any accidental or injected payment/card fields
+    if any(k.lower() in _WAITLIST_FORBIDDEN_PAYMENT_KEYS for k in data.keys()):
+        return jsonify({'error': 'Payment collection is not active during Pro waitlist registration.'}), 400
+
+    consent_raw = str(data.get('consent') if data.get('consent') is not None else '').strip().lower()
+    if consent_raw not in ('true', '1', 'yes', 'on'):
+        return jsonify({'error': 'Explicit consent is required to register your waitlist interest.'}), 400
+
+    raw_features = data.get('requested_features') or []
+    if not isinstance(raw_features, list):
+        return jsonify({'error': 'requested_features must be a list of feature preferences'}), 400
+    clean_features = []
+    for item in raw_features[:10]:
+        s = str(item or '').strip()[:60]
+        if s and s not in clean_features:
+            clean_features.append(s)
+
+    feature_notes = (data.get('feature_notes') or '').strip()[:1000]
+    source = (data.get('source') or 'account_modal').strip().lower()
+    if source not in ('account_modal', 'pricing_section', 'captions_studio', 'homepage', 'direct'):
+        source = 'account_modal'
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("BEGIN IMMEDIATE")
+        user_row = _resolve_authenticated_user(conn, current_user)
+        if not user_row:
+            conn.rollback()
+            return jsonify({'error': 'Authenticated account not found'}), 404
+
+        auth_email = user_row['email'].strip().lower()
+        auth_uid = user_row['user_id'] or ''
+        supplied_name = (data.get('name') if data.get('name') is not None else (user_row['full_name'] or '')).strip()[:120]
+
+        existing = conn.execute(
+            "SELECT waitlist_id, status, created_at FROM pro_waitlist WHERE user_id = ? OR LOWER(TRIM(email)) = ? LIMIT 1",
+            (auth_uid, auth_email),
+        ).fetchone()
+        if existing:
+            conn.rollback()
+            return jsonify({
+                'error': f"You are already registered on the Pro waitlist ({existing['waitlist_id']}).",
+                'already_registered': True,
+                'waitlist_id': existing['waitlist_id'],
+                'status': existing['status'],
+            }), 409
+
+        waitlist_id = f"WL-{datetime.utcnow().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+        now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        conn.execute(
+            """
+            INSERT INTO pro_waitlist (
+                waitlist_id, user_id, email, name, requested_features, feature_notes,
+                source, consent_given, status, admin_notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'Waiting', '', ?, ?)
+            """,
+            (
+                waitlist_id,
+                auth_uid,
+                auth_email,
+                supplied_name,
+                json.dumps(clean_features, ensure_ascii=False),
+                feature_notes,
+                source,
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return jsonify({
+            'success': True,
+            'message': "Thank you! We've added your interest to our Pro launch waitlist.",
+            'entry': {
+                'waitlist_id': waitlist_id,
+                'user_id': auth_uid,
+                'email': auth_email,
+                'name': supplied_name,
+                'requested_features': clean_features,
+                'feature_notes': feature_notes,
+                'source': source,
+                'consent_given': True,
+                'status': 'Waiting',
+                'created_at': now_iso,
+            },
+        }), 201
+    except sqlite3.IntegrityError:
+        if conn:
+            conn.rollback()
+        return jsonify({'error': 'You are already registered on the Pro waitlist.', 'already_registered': True}), 409
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        return jsonify({'error': f'Failed to register waitlist interest: {str(exc)}'}), 500
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/support/admin/waitlist', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_list_waitlist(current_user):
+    """Private admin endpoint to inspect, search, and filter Pro waitlist entries."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        entries = _query_waitlist_records(conn, request.args)
+        status_counts = Counter(e.get('status', 'Waiting') for e in entries)
+        return jsonify({
+            'success': True,
+            'entries': entries,
+            'summary': {
+                'total': len(entries),
+                'status_counts': dict(status_counts),
+            },
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/support/admin/waitlist/<waitlist_id>', methods=['PATCH'])
+@token_required
+@private_workspace_required
+def admin_update_waitlist_entry(current_user, waitlist_id):
+    """Private admin endpoint to update Pro waitlist entry status or admin notes."""
+    data = request.get_json(silent=True) or {}
+    new_status = data.get('status')
+    new_notes = data.get('admin_notes')
+    if new_status is not None and new_status not in ALLOWED_WAITLIST_STATUSES:
+        return jsonify({'error': 'Invalid waitlist status value.'}), 400
+
+    now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute(
+            "SELECT waitlist_id, status, admin_notes FROM pro_waitlist WHERE waitlist_id = ?",
+            (waitlist_id,),
+        ).fetchone()
+        if not row:
+            return jsonify({'error': 'Waitlist record not found'}), 404
+
+        final_status = new_status if new_status is not None else row['status']
+        final_notes = (str(new_notes)[:4000] if new_notes is not None else row['admin_notes'])
+        conn.execute(
+            "UPDATE pro_waitlist SET status = ?, admin_notes = ?, updated_at = ? WHERE waitlist_id = ?",
+            (final_status, final_notes, now_iso, waitlist_id),
+        )
+        conn.commit()
+        updated = conn.execute(
+            """
+            SELECT waitlist_id, user_id, email, name, requested_features, feature_notes,
+                   source, consent_given, status, admin_notes, created_at, updated_at
+            FROM pro_waitlist WHERE waitlist_id = ?
+            """,
+            (waitlist_id,),
+        ).fetchone()
+        entry = dict(updated)
+        try:
+            entry['requested_features'] = json.loads(entry.get('requested_features') or '[]')
+        except Exception:
+            entry['requested_features'] = []
+        entry['consent_given'] = bool(entry.get('consent_given', 1))
+        return jsonify({'success': True, 'entry': entry})
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/support/admin/waitlist/export', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_export_waitlist(current_user):
+    """Export filtered Pro waitlist registrations as Excel (.xlsx) or CSV (.csv)."""
+    fmt = (request.args.get('format') or 'csv').strip().lower()
+    if fmt not in ('csv', 'xlsx'):
+        return jsonify({'error': 'Format must be csv or xlsx'}), 400
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        entries = _query_waitlist_records(conn, request.args)
+    finally:
+        if conn:
+            conn.close()
+
+    stamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+    if fmt == 'xlsx':
+        xlsx_bytes = build_waitlist_xlsx_bytes(entries)
+        return app.response_class(
+            xlsx_bytes,
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers={
+                'Content-Disposition': f'attachment; filename=editorshall_pro_waitlist_{stamp}.xlsx',
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    sio = io.StringIO()
+    writer = csv.writer(sio)
+    writer.writerow([
+        'Waitlist ID', 'User ID', 'Email', 'Name', 'Requested Features',
+        'Feature Notes', 'Source', 'Consent Given', 'Status', 'Admin Notes', 'Created At', 'Updated At',
+    ])
+    for w in entries:
+        def _safe_csv_cell(v):
+            s = '' if v is None else str(v)
+            return ("'" + s) if (s and s[0] in ('=', '+', '-', '@')) else s
+
+        feats_str = ', '.join(str(x) for x in (w.get('requested_features') or []))
+        writer.writerow([
+            _safe_csv_cell(w.get('waitlist_id')),
+            _safe_csv_cell(w.get('user_id')),
+            _safe_csv_cell(w.get('email')),
+            _safe_csv_cell(w.get('name')),
+            _safe_csv_cell(feats_str),
+            _safe_csv_cell(w.get('feature_notes')),
+            _safe_csv_cell(w.get('source')),
+            'Yes' if w.get('consent_given', True) else 'No',
+            _safe_csv_cell(w.get('status')),
+            _safe_csv_cell(w.get('admin_notes')),
+            _safe_csv_cell(w.get('created_at')),
+            _safe_csv_cell(w.get('updated_at')),
+        ])
+
+    csv_bytes = ('\ufeff' + sio.getvalue()).encode('utf-8')
+    return app.response_class(
+        csv_bytes,
+        mimetype='text/csv; charset=utf-8',
+        headers={
+            'Content-Disposition': f'attachment; filename=editorshall_pro_waitlist_{stamp}.csv',
+            'Cache-Control': 'no-store',
+        },
+    )
+
+
+# --- Complete Private Administrator Dashboard APIs (@token_required + @private_workspace_required) ---
+
+_ADMIN_ALLOWED_DB_TABLES = (
+    'users',
+    'video_jobs',
+    'quota_reservations',
+    'captions_assets',
+    'support_tickets',
+    'platform_ratings',
+    'pro_waitlist',
+    'revoked_tokens',
+    'upload_locks',
+    'password_resets',
+    'email_verifications',
+    'app_settings',
+)
+
+
+def _dir_size_bytes(folder_path: str) -> tuple:
+    total_b = 0
+    file_cnt = 0
+    try:
+        if os.path.isdir(folder_path):
+            for entry in os.scandir(folder_path):
+                if entry.is_file():
+                    file_cnt += 1
+                    try:
+                        total_b += entry.stat().st_size
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return total_b, file_cnt
+
+
+def _utc_str_to_ist_date(raw_ts: str) -> str:
+    if not raw_ts:
+        return ''
+    try:
+        return _parse_utc_timestamp(raw_ts).astimezone(IST_TZ).date().isoformat()
+    except Exception:
+        return str(raw_ts)[:10]
+
+
+@app.route('/admin/overview', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_dashboard_overview(current_user):
+    """Aggregate live platform KPIs strictly from SQLite without secrets or mocks."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        today_ist = datetime.now(timezone.utc).astimezone(IST_TZ).date().isoformat()
+
+        users_rows = conn.execute(
+            "SELECT user_id, account_status, email_verified, created_at, last_activity_at, plan FROM users"
+        ).fetchall()
+        total_users = len(users_rows)
+        new_today = sum(1 for u in users_rows if _utc_str_to_ist_date(u['created_at']) == today_ist)
+        active_today = sum(1 for u in users_rows if _utc_str_to_ist_date(u['last_activity_at']) == today_ist)
+        suspended_users = sum(1 for u in users_rows if (u['account_status'] or 'Active').strip().lower() == 'suspended')
+        verified_users = sum(1 for u in users_rows if bool(u['email_verified']))
+
+        jobs_rows = conn.execute(
+            "SELECT status, created_at, processing_duration_sec FROM video_jobs"
+        ).fetchall()
+        total_jobs = len(jobs_rows)
+        jobs_today = sum(1 for j in jobs_rows if _utc_str_to_ist_date(j['created_at']) == today_ist)
+        completed_jobs = sum(1 for j in jobs_rows if j['status'] == 'completed')
+        failed_jobs = sum(1 for j in jobs_rows if j['status'] == 'failed')
+        cancelled_jobs = sum(1 for j in jobs_rows if j['status'] == 'cancelled')
+        processing_jobs = sum(1 for j in jobs_rows if j['status'] in ('queued', 'processing'))
+        durations = [float(j['processing_duration_sec']) for j in jobs_rows if j['processing_duration_sec'] is not None]
+        avg_proc_sec = round(sum(durations) / len(durations), 2) if durations else None
+
+        tickets_rows = conn.execute("SELECT status, rating FROM support_tickets").fetchall()
+        total_tickets = len(tickets_rows)
+        unresolved_tickets = sum(1 for t in tickets_rows if (t['status'] or 'New') not in ('Resolved', 'Closed'))
+
+        ratings_rows = conn.execute("SELECT rating FROM platform_ratings").fetchall()
+        all_ratings = [int(t['rating']) for t in tickets_rows if t['rating'] is not None] + [
+            int(r['rating']) for r in ratings_rows if r['rating'] is not None
+        ]
+        avg_rating = round(sum(all_ratings) / len(all_ratings), 2) if all_ratings else None
+
+        waitlist_rows = conn.execute("SELECT status FROM pro_waitlist").fetchall()
+        total_waitlist = len(waitlist_rows)
+        waiting_waitlist = sum(1 for w in waitlist_rows if (w['status'] or 'Waiting') == 'Waiting')
+
+        return jsonify({
+            'success': True,
+            'today_ist': today_ist,
+            'overview': {
+                'total_users': total_users,
+                'new_registrations_today': new_today,
+                'active_users_today': active_today,
+                'suspended_users': suspended_users,
+                'verified_users': verified_users,
+                'total_jobs': total_jobs,
+                'jobs_today': jobs_today,
+                'completed_jobs': completed_jobs,
+                'failed_jobs': failed_jobs,
+                'cancelled_jobs': cancelled_jobs,
+                'processing_jobs': processing_jobs,
+                'avg_processing_duration_sec': avg_proc_sec,
+                'total_support_tickets': total_tickets,
+                'unresolved_support_tickets': unresolved_tickets,
+                'total_waitlist': total_waitlist,
+                'waiting_waitlist': waiting_waitlist,
+                'total_ratings': len(all_ratings),
+                'avg_user_rating': avg_rating,
+            },
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/admin/analytics', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_dashboard_analytics(current_user):
+    """Return real time-series trends and breakdowns over configurable date windows."""
+    try:
+        days = max(1, min(90, int(request.args.get('days') or 14)))
+    except ValueError:
+        days = 14
+    date_from = (request.args.get('date_from') or '').strip()
+    date_to = (request.args.get('date_to') or '').strip()
+
+    now_ist_date = datetime.now(timezone.utc).astimezone(IST_TZ).date()
+    if date_from and date_to:
+        try:
+            d_start = datetime.strptime(date_from, '%Y-%m-%d').date()
+            d_end = datetime.strptime(date_to, '%Y-%m-%d').date()
+            if d_end < d_start:
+                d_start, d_end = d_end, d_start
+            span = min(90, (d_end - d_start).days + 1)
+            day_keys = [(d_end - timedelta(days=i)).isoformat() for i in range(span - 1, -1, -1)]
+        except ValueError:
+            day_keys = [(now_ist_date - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+    else:
+        day_keys = [(now_ist_date - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        reg_by_day = Counter()
+        plan_counts = Counter()
+        for u in conn.execute("SELECT created_at, plan FROM users").fetchall():
+            dk = _utc_str_to_ist_date(u['created_at'])
+            if dk:
+                reg_by_day[dk] += 1
+            plan_counts[(u['plan'] or 'free').lower()] += 1
+
+        gen_by_day = {k: {'date': k, 'completed': 0, 'failed': 0, 'cancelled': 0, 'total': 0} for k in day_keys}
+        for j in conn.execute("SELECT status, created_at FROM video_jobs").fetchall():
+            dk = _utc_str_to_ist_date(j['created_at'])
+            if dk in gen_by_day:
+                gen_by_day[dk]['total'] += 1
+                st = j['status']
+                if st in ('completed', 'failed', 'cancelled'):
+                    gen_by_day[dk][st] += 1
+
+        wl_by_day = Counter()
+        for w in conn.execute("SELECT created_at FROM pro_waitlist").fetchall():
+            dk = _utc_str_to_ist_date(w['created_at'])
+            if dk:
+                wl_by_day[dk] += 1
+
+        ticket_by_day = Counter()
+        cat_counts = Counter()
+        rating_dist = Counter()
+        for t in conn.execute("SELECT created_at, category, rating FROM support_tickets").fetchall():
+            dk = _utc_str_to_ist_date(t['created_at'])
+            if dk:
+                ticket_by_day[dk] += 1
+            if t['category']:
+                cat_counts[t['category']] += 1
+            if t['rating'] is not None:
+                rating_dist[int(t['rating'])] += 1
+        for r in conn.execute("SELECT rating FROM platform_ratings").fetchall():
+            if r['rating'] is not None:
+                rating_dist[int(r['rating'])] += 1
+
+        top_users = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT user_id, email, full_name, plan, account_status, COALESCE(clips_generated, 0) AS clips_generated, last_activity_at
+                FROM users
+                ORDER BY COALESCE(clips_generated, 0) DESC, id ASC
+                LIMIT 10
+                """
+            ).fetchall()
+        ]
+
+        return jsonify({
+            'success': True,
+            'daily_registrations': [{'date': k, 'count': reg_by_day[k]} for k in day_keys],
+            'daily_generations': [gen_by_day[k] for k in day_keys],
+            'daily_waitlist': [{'date': k, 'count': wl_by_day[k]} for k in day_keys],
+            'daily_tickets': [{'date': k, 'count': ticket_by_day[k]} for k in day_keys],
+            'rating_distribution': [{'rating': star, 'count': rating_dist[star]} for star in range(1, 6)],
+            'plan_breakdown': dict(plan_counts),
+            'ticket_category_breakdown': dict(cat_counts),
+            'top_active_users': top_users,
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/admin/users', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_list_users(current_user):
+    """List registered accounts with search/filter and live IST daily quota calculations (never exposes hashes)."""
+    q = (request.args.get('q') or '').strip().lower()
+    status_filter = (request.args.get('status') or 'All').strip()
+    plan_filter = (request.args.get('plan') or 'All').strip().lower()
+    verified_filter = (request.args.get('verified') or 'All').strip().lower()
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        rows = conn.execute(
+            """
+            SELECT id, user_id, email, full_name, plan, COALESCE(clips_generated, 0) AS clips_generated,
+                   COALESCE(account_status, 'Active') AS account_status,
+                   COALESCE(email_verified, 0) AS email_verified,
+                   email_verified_at, created_at, last_login_at, last_activity_at
+            FROM users
+            ORDER BY id DESC
+            """
+        ).fetchall()
+
+        users_out = []
+        for r in rows:
+            email_val = r['email'] or ''
+            uid_val = r['user_id'] or ''
+            fname_val = r['full_name'] or ''
+            acct_st = (r['account_status'] or 'Active').strip()
+            plan_val = (r['plan'] or 'free').strip().lower()
+            is_ver = bool(r['email_verified'])
+
+            if q and not (q in email_val.lower() or q in uid_val.lower() or q in fname_val.lower()):
+                continue
+            if status_filter != 'All' and acct_st.lower() != status_filter.lower():
+                continue
+            if plan_filter != 'all' and plan_val != plan_filter:
+                continue
+            if verified_filter == 'verified' and not is_ver:
+                continue
+            if verified_filter == 'unverified' and is_ver:
+                continue
+
+            quota = _compute_user_daily_quota(conn, email_val)
+            users_out.append({
+                'user_id': uid_val,
+                'email': email_val,
+                'full_name': fname_val,
+                'account_status': acct_st,
+                'email_verified': is_ver,
+                'email_verified_at': r['email_verified_at'],
+                'plan': plan_val,
+                'lifetime_generations': int(r['clips_generated'] or 0),
+                'day_number': quota['day_number'],
+                'daily_limit': quota['daily_limit'],
+                'daily_used': quota['daily_used'],
+                'daily_remaining': quota['daily_remaining'],
+                'created_at': r['created_at'],
+                'last_login_at': r['last_login_at'],
+                'last_activity_at': r['last_activity_at'],
+            })
+
+        return jsonify({
+            'success': True,
+            'users': users_out,
+            'total': len(users_out),
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/admin/users/<user_id>', methods=['PATCH'])
+@token_required
+@private_workspace_required
+def admin_update_user(current_user, user_id):
+    """Update a user's account_status ('Active'/'Suspended') or plan cleanly via admin controls."""
+    data = request.get_json(silent=True) or {}
+    new_status = data.get('account_status')
+    new_plan = data.get('plan')
+
+    if new_status is not None:
+        norm_st = str(new_status).strip().capitalize()
+        if norm_st not in ('Active', 'Suspended'):
+            return jsonify({'error': "account_status must be 'Active' or 'Suspended'"}), 400
+        new_status = norm_st
+    if new_plan is not None:
+        norm_pl = str(new_plan).strip().lower()
+        if norm_pl not in ('free', 'pro'):
+            return jsonify({'error': "plan must be 'free' or 'pro'"}), 400
+        new_plan = norm_pl
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute(
+            "SELECT id, user_id, email, account_status, plan FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return jsonify({'error': 'User not found'}), 404
+
+        final_st = new_status if new_status is not None else (row['account_status'] or 'Active')
+        final_pl = new_plan if new_plan is not None else (row['plan'] or 'free')
+        conn.execute(
+            "UPDATE users SET account_status = ?, plan = ? WHERE id = ?",
+            (final_st, final_pl, row['id']),
+        )
+        conn.commit()
+        updated = conn.execute(
+            """
+            SELECT user_id, email, full_name, plan, COALESCE(clips_generated, 0) AS clips_generated,
+                   account_status, COALESCE(email_verified, 0) AS email_verified,
+                   created_at, last_login_at, last_activity_at
+            FROM users WHERE id = ?
+            """,
+            (row['id'],),
+        ).fetchone()
+        quota = _compute_user_daily_quota(conn, updated['email'])
+        return jsonify({
+            'success': True,
+            'user': {
+                **dict(updated),
+                'email_verified': bool(updated['email_verified']),
+                'lifetime_generations': updated['clips_generated'],
+                'daily_limit': quota['daily_limit'],
+                'daily_used': quota['daily_used'],
+                'daily_remaining': quota['daily_remaining'],
+                'day_number': quota['day_number'],
+            },
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/admin/jobs', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_list_jobs(current_user):
+    """List video generation jobs with status/search/date filters."""
+    q = (request.args.get('q') or '').strip()
+    status = (request.args.get('status') or 'All').strip().lower()
+    date_from = (request.args.get('date_from') or '').strip()
+    date_to = (request.args.get('date_to') or '').strip()
+
+    clauses = []
+    params = []
+    if q:
+        like = f"%{q}%"
+        clauses.append("(job_id LIKE ? OR LOWER(user_email) LIKE LOWER(?) OR LOWER(user_id) LIKE LOWER(?) OR LOWER(source_filename) LIKE LOWER(?))")
+        params.extend([like, like, like, like])
+    if status and status != 'all':
+        clauses.append("LOWER(status) = ?")
+        params.append(status)
+    if date_from:
+        clauses.append("created_at >= ?")
+        params.append(f"{date_from}T00:00:00Z")
+    if date_to:
+        clauses.append("created_at <= ?")
+        params.append(f"{date_to}T23:59:59Z")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = None
+    try:
+        conn = get_db_connection()
+        rows = conn.execute(
+            f"""
+            SELECT job_id, user_id, user_email, source_filename, video_duration, file_size,
+                   status, progress, stage, stage_label, error_message, idempotency_key,
+                   worker_pid, created_at, started_at, completed_at, processing_duration_sec
+            FROM video_jobs {where_sql}
+            ORDER BY created_at DESC
+            LIMIT 250
+            """,
+            tuple(params),
+        ).fetchall()
+        jobs = [dict(r) for r in rows]
+        status_counts = Counter(j['status'] for j in jobs)
+        return jsonify({
+            'success': True,
+            'jobs': jobs,
+            'summary': {
+                'total': len(jobs),
+                'status_counts': dict(status_counts),
+            },
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/admin/jobs/<job_id>/recover', methods=['POST'])
+@token_required
+@private_workspace_required
+def admin_recover_stuck_job(current_user, job_id):
+    """Safely mark an interrupted/stuck processing job as failed and release its quota reservation."""
+    ok = _finalize_video_job_and_quota(
+        job_id,
+        status='failed',
+        progress=100,
+        stage='failed',
+        stage_label='Recovered by administrator',
+        error_message='Marked failed and released by administrator.',
+    )
+    if not ok:
+        return jsonify({'error': 'Job not found or could not be recovered'}), 404
+    _update_job(
+        job_id,
+        status='failed',
+        progress=100,
+        stage='failed',
+        stage_label='Recovered by administrator',
+        error='Marked failed and released by administrator.',
+    )
+    return jsonify({'success': True, 'job_id': job_id, 'status': 'failed'})
+
+
+@app.route('/admin/quotas', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_quotas_ledger(current_user):
+    """Return today's IST quota summary per account and recent reservation ledger."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        users_rows = conn.execute(
+            "SELECT user_id, email, plan, account_status, created_at, COALESCE(clips_generated, 0) AS clips_generated FROM users ORDER BY id DESC"
+        ).fetchall()
+        user_quotas = []
+        for u in users_rows:
+            q = _compute_user_daily_quota(conn, u['email'])
+            user_quotas.append({
+                'user_id': u['user_id'],
+                'email': u['email'],
+                'account_status': u['account_status'] or 'Active',
+                **q,
+            })
+
+        reservations = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT reservation_id, job_id, user_email, quota_date_ist, status, created_at, updated_at
+                FROM quota_reservations
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            ).fetchall()
+        ]
+        return jsonify({
+            'success': True,
+            'today_ist': datetime.now(timezone.utc).astimezone(IST_TZ).date().isoformat(),
+            'user_quotas': user_quotas,
+            'reservations': reservations,
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/admin/database', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_database_stats(current_user):
+    """Return non-sensitive SQLite table row counts and local storage usage."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        table_counts = {}
+        for tbl in _ADMIN_ALLOWED_DB_TABLES:
+            table_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+
+        db_bytes = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
+        wal_path = f"{DB_PATH}-wal"
+        wal_bytes = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+
+        cap_b, cap_cnt = _dir_size_bytes(CAPTIONS_FOLDER)
+        up_b, up_cnt = _dir_size_bytes(UPLOAD_FOLDER)
+        sup_b, sup_cnt = _dir_size_bytes(SUPPORT_FOLDER)
+
+        return jsonify({
+            'success': True,
+            'database': {
+                'path_basename': os.path.basename(DB_PATH),
+                'journal_mode': journal_mode,
+                'db_size_bytes': db_bytes,
+                'wal_size_bytes': wal_bytes,
+                'table_counts': table_counts,
+            },
+            'storage': {
+                'captions_tool': {'files': cap_cnt, 'bytes': cap_b},
+                'uploads': {'files': up_cnt, 'bytes': up_b},
+                'support_attachments': {'files': sup_cnt, 'bytes': sup_b},
+            },
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+_LOCKED_POLICY_SETTINGS = {
+    'max_upload_duration_sec',
+    'free_day_odd_quota',
+    'free_day_even_quota',
+}
+
+_ADMIN_EDITABLE_SETTING_VALIDATORS = {
+    'allow_cloud_asr': lambda v: 'true' if str(v).strip().lower() in ('true', '1', 'yes') else 'false',
+    'waitlist_enabled': lambda v: 'true' if str(v).strip().lower() in ('true', '1', 'yes') else 'false',
+    'support_enabled': lambda v: 'true' if str(v).strip().lower() in ('true', '1', 'yes') else 'false',
+    'job_timeout_sec': lambda v: str(int(max(60, min(1800, int(v))))),
+}
+
+
+@app.route('/admin/database/cleanup', methods=['POST'])
+@token_required
+@private_workspace_required
+def admin_database_cleanup(current_user):
+    """Safely prune ONLY expired tokens, locks, old OTPs, and recover stalled orphan jobs / abandoned temps."""
+    purged = _run_maintenance_sweep(temp_ttl_sec=3600, orphan_age_sec=600)
+    return jsonify({'success': True, 'purged': purged})
+
+
+@app.route('/admin/system-health', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_system_health(current_user):
+    """Return real server, GPU/CUDA, FFmpeg, Whisper, disk, and active job diagnostics."""
+    cuda_available = False
+    gpu_name = None
+    vram_total_gb = None
+    try:
+        import torch
+        cuda_available = bool(torch.cuda.is_available())
+        if cuda_available:
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_total_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 2)
+    except Exception:
+        pass
+
+    ffmpeg_exe = _get_ffmpeg_location()
+    disk = shutil.disk_usage(os.getcwd())
+    whisper_cache = os.path.join(os.path.expanduser('~'), '.cache', 'whisper', 'small.pt')
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        active_jobs = int(conn.execute("SELECT COUNT(*) FROM video_jobs WHERE status IN ('queued', 'processing')").fetchone()[0])
+        active_locks = int(conn.execute("SELECT COUNT(*) FROM upload_locks WHERE expires_at > ?", (time.time(),)).fetchone()[0])
+        cloud_row = conn.execute("SELECT setting_value FROM app_settings WHERE setting_key = 'allow_cloud_asr'").fetchone()
+        allow_cloud_asr = (cloud_row['setting_value'].lower() == 'true') if cloud_row else False
+        wal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    finally:
+        if conn:
+            conn.close()
+
+    return jsonify({
+        'success': True,
+        'health': {
+            'python_version': sys.version.split()[0],
+            'sqlite_journal_mode': wal_mode,
+            'cuda_available': cuda_available,
+            'gpu_name': gpu_name,
+            'vram_total_gb': vram_total_gb,
+            'ffmpeg_available': bool(ffmpeg_exe),
+            'ffmpeg_binary': os.path.basename(ffmpeg_exe) if ffmpeg_exe else None,
+            'whisper_small_cached': os.path.exists(whisper_cache),
+            'disk_total_gb': round(disk.total / (1024 ** 3), 2),
+            'disk_free_gb': round(disk.free / (1024 ** 3), 2),
+            'active_jobs': active_jobs,
+            'active_upload_locks': active_locks,
+            'allow_cloud_asr': allow_cloud_asr,
+        },
+    })
+
+
+def _serialize_admin_settings(rows):
+    out = []
+    for r in rows:
+        item = dict(r)
+        is_locked = item['setting_key'] in _LOCKED_POLICY_SETTINGS
+        item['editable'] = (not is_locked) and (item['setting_key'] in _ADMIN_EDITABLE_SETTING_VALIDATORS)
+        item['enforcement_mode'] = 'locked_policy' if is_locked else 'enforced_live'
+        out.append(item)
+    return out
+
+
+@app.route('/admin/settings', methods=['GET'])
+@token_required
+@private_workspace_required
+def admin_get_settings(current_user):
+    """Return non-secret operational settings from SQLite app_settings with live vs locked enforcement state."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        rows = conn.execute(
+            "SELECT setting_key, setting_value, value_type, description, updated_at, updated_by FROM app_settings ORDER BY setting_key ASC"
+        ).fetchall()
+        return jsonify({
+            'success': True,
+            'settings': _serialize_admin_settings(rows),
+        })
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.route('/admin/settings', methods=['PATCH'])
+@token_required
+@private_workspace_required
+def admin_update_settings(current_user):
+    """Validate and update live-enforced operational settings; reject unknown or policy-locked keys."""
+    data = request.get_json(silent=True) or {}
+    updates = data.get('settings') if isinstance(data.get('settings'), dict) else data
+    if not isinstance(updates, dict) or not updates:
+        return jsonify({'error': 'No settings provided'}), 400
+
+    now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    conn = None
+    try:
+        conn = get_db_connection()
+        for key, raw_val in updates.items():
+            if key in _LOCKED_POLICY_SETTINGS:
+                return jsonify({
+                    'error': f'Setting "{key}" is a locked launch policy invariant and cannot be overridden dynamically.',
+                    'locked_policy': True,
+                }), 400
+            if key not in _ADMIN_EDITABLE_SETTING_VALIDATORS:
+                return jsonify({'error': f'Setting "{key}" is not configurable or unknown.'}), 400
+            try:
+                clean_val = _ADMIN_EDITABLE_SETTING_VALIDATORS[key](raw_val)
+            except (TypeError, ValueError):
+                return jsonify({'error': f'Invalid value for "{key}"'}), 400
+            conn.execute(
+                "UPDATE app_settings SET setting_value = ?, updated_at = ?, updated_by = ? WHERE setting_key = ?",
+                (clean_val, now_iso, current_user, key),
+            )
+        conn.commit()
+        rows = conn.execute(
+            "SELECT setting_key, setting_value, value_type, description, updated_at, updated_by FROM app_settings ORDER BY setting_key ASC"
+        ).fetchall()
+        return jsonify({'success': True, 'settings': _serialize_admin_settings(rows)})
+    finally:
+        if conn:
+            conn.close()
+
+
 @app.route('/refresh-token', methods=['POST'])
 def refresh_token():
     data = request.get_json(silent=True) or {}
     token = data.get('refresh_token')
     if not token:
         return jsonify({'error': 'Refresh token is required'}), 400
+    conn = None
     try:
-        # Verify the refresh token
         payload = jwt.decode(token, app.config['SECRET_KEY'], algorithms=["HS256"])
-        
-        # Check if it's actually a refresh token
         if payload.get('token_type') != 'refresh':
             return jsonify({'error': 'Invalid token type'}), 401
-            
-        # Generate new tokens
-        access_token, new_refresh_token = generate_tokens(payload['email'])
-        
-        return jsonify({
+
+        conn = get_db_connection()
+        old_jti = (payload.get('jti') or '').strip()
+        if old_jti:
+            rev = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1", (old_jti,)).fetchone()
+            if rev:
+                return jsonify({'error': 'Session has been logged out. Please sign in again.', 'code': 'SESSION_REVOKED'}), 401
+
+        user_row = _resolve_authenticated_user(conn, payload.get('email'), expected_user_id=payload.get('user_id'))
+        if not user_row:
+            return jsonify({'error': 'Account not found'}), 401
+        if payload.get('tv') is not None and int(payload.get('tv') or 1) != int(user_row['token_version'] or 1):
+            return jsonify({'error': 'Session invalidated after credential change. Please sign in again.', 'code': 'SESSION_REVOKED'}), 401
+        if (user_row['account_status'] or 'Active').strip().lower() == 'suspended':
+            return jsonify({
+                'error': 'Your account has been suspended. Please contact support.',
+                'code': 'ACCOUNT_SUSPENDED',
+            }), 403
+
+        if old_jti:
+            _revoke_token_jti(conn, old_jti, user_row['email'], 'refresh', payload.get('exp'))
+        _touch_user_activity(conn, user_row['email'].lower())
+        conn.commit()
+
+        access_token, new_refresh_token = generate_tokens(
+            user_row['email'],
+            user_row['user_id'],
+            token_version=user_row['token_version'],
+        )
+        resp = jsonify({
             'success': True,
             'access_token': access_token,
             'refresh_token': new_refresh_token
         })
+        return _attach_access_cookie(resp, access_token)
     except jwt.ExpiredSignatureError:
         return jsonify({'error': 'Refresh token has expired'}), 401
     except jwt.InvalidTokenError:
@@ -6185,6 +10143,9 @@ def refresh_token():
     except Exception as e:
         print(f"❌ Token refresh error: {e}")
         return jsonify({'error': 'Token refresh failed'}), 500
+    finally:
+        if conn:
+            conn.close()
 
 def process_short(video_path, target_lang="en"):
     global _whisper_model, _text_gen

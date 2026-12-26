@@ -1,4 +1,5 @@
-export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+export const API_BASE_URL =
+  import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5000' : '');
 
 // Register function for AuthSplitScreen
 export async function register(name: string, email: string, password: string): Promise<{ success: boolean; message?: string }> {
@@ -31,21 +32,7 @@ export async function login(email: string, password: string): Promise<AuthTokens
   return data;
 }
 
-export async function demoLogin(): Promise<AuthTokens> {
-  const response = await fetch(`${API_BASE_URL}/demo-login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' }
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || data.message || 'Demo login failed');
-  }
-  if (!data.access_token || !data.refresh_token) {
-    throw new Error('Authentication tokens missing in server response');
-  }
-  storeTokens({ access_token: data.access_token, refresh_token: data.refresh_token });
-  return data;
-}
+// Login and Register functions are handled via /login and /register endpoints.
 // src/auth.ts
 
 export interface AuthTokens {
@@ -105,9 +92,26 @@ export const getCurrentUser = (): UserInfo | null => {
   }
 };
 
-// 5. Logout and clear tokens
+// 5. Logout and revoke tokens on the backend
 export const logout = (): void => {
+  const tokens = getTokens();
+  if (tokens?.access_token || tokens?.refresh_token) {
+    try {
+      fetch(`${API_BASE_URL}/logout`, {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tokens.access_token ? { 'Authorization': `Bearer ${tokens.access_token}` } : {}),
+        },
+        body: JSON.stringify({ refresh_token: tokens.refresh_token || '' }),
+      }).catch(() => {});
+    } catch {
+      // Best-effort server revocation
+    }
+  }
   localStorage.removeItem(AUTH_STORAGE_KEY);
+  sessionStorage.removeItem('editorshall_private_token');
   window.location.href = '/';
 };
 
@@ -162,12 +166,15 @@ export const makeAuthenticatedRequest = async (
       throw new Error('No authentication token available after refresh');
     }
   }
-  const authHeaders = {
+  const privToken = sessionStorage.getItem('editorshall_private_token');
+  const authHeaders: Record<string, string> = {
     'Authorization': `Bearer ${tokens.access_token}`,
-    ...options.headers
+    ...(privToken ? { 'X-Private-Token': privToken } : {}),
+    ...(options.headers as Record<string, string> | undefined),
   };
   return fetch(url, {
     ...options,
+    credentials: 'include',
     headers: authHeaders
   });
 };
@@ -205,9 +212,26 @@ export async function confirmPasswordReset(email: string, code: string, newPassw
 }
 
 export interface AccountProfile {
+  user_id?: string;
   email: string;
+  full_name?: string;
+  account_status?: string;
+  email_verified?: boolean;
+  email_verified_at?: string | null;
+  created_at?: string;
+  last_login_at?: string | null;
+  last_activity_at?: string | null;
   plan: string;
+  daily_limit: number;
+  daily_used: number;
+  daily_consumed: number;
+  daily_reserved: number;
+  daily_remaining: number;
+  day_number: number;
+  quota_date_ist: string;
+  next_reset_ist: string;
   clips_generated: number;
+  lifetime_generations?: number;
   quota_limit: number;
 }
 
@@ -218,13 +242,65 @@ export async function fetchAccountProfile(): Promise<AccountProfile> {
   return data;
 }
 
-export async function upgradeAccountPlan(plan: 'free' | 'pro'): Promise<AccountProfile> {
-  const res = await makeAuthenticatedRequest(`${API_BASE_URL}/upgrade-plan`, {
+// Pro plan interest is handled via /waitlist/pro endpoints.
+
+const PRIVATE_TOKEN_KEY = 'editorshall_private_token';
+
+export function getPrivateWorkspaceToken(): string | null {
+  try {
+    const tok = sessionStorage.getItem(PRIVATE_TOKEN_KEY);
+    if (!tok) return null;
+    const payload = JSON.parse(atob(tok.split('.')[1]));
+    if (payload?.exp && payload.exp > Date.now() / 1000 && payload?.private_workspace === true) {
+      return tok;
+    }
+    sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+    return null;
+  } catch {
+    sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+    return null;
+  }
+}
+
+export async function loginPrivateWorkspace(password: string): Promise<boolean> {
+  const res = await makeAuthenticatedRequest(`${API_BASE_URL}/private-workspace/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ plan }),
+    body: JSON.stringify({ password }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Failed to update plan');
-  return data;
+  if (!res.ok || !data.authorized) {
+    throw new Error(data.error || 'Private workspace authentication failed');
+  }
+  if (data.private_token) {
+    sessionStorage.setItem(PRIVATE_TOKEN_KEY, data.private_token);
+  }
+  return true;
+}
+
+export async function verifyPrivateWorkspaceSession(): Promise<boolean> {
+  try {
+    const res = await makeAuthenticatedRequest(`${API_BASE_URL}/private-workspace/status`);
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => ({}));
+    if (!data.authorized) {
+      sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function logoutPrivateWorkspace(): Promise<void> {
+  sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+  try {
+    await fetch(`${API_BASE_URL}/private-workspace/logout`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+  } catch {
+    // ignore network errors during logout
+  }
 }

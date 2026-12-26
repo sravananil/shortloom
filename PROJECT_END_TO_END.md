@@ -1,327 +1,391 @@
-# ShortLoom — Complete End-to-End Technical & Product Documentation
+# EditorsHall (formerly ShortLoom) — Complete End-to-End Technical & Product Documentation
 
-> **ShortLoom** is an AI-powered short-form video creation, editing, and metadata intelligence platform built to turn long-form videos, raw recordings, or YouTube links into publish-ready **YouTube Shorts, Instagram Reels, and TikTok** clips—complete with word-timed captions, neural 3D parallax B-roll, AI depth compositing, a CapCut-style multi-track studio editor, creator templates, and real-time **Gemini + Apify** viral titles, hooks, descriptions, and hashtags.
+> **EditorsHall** is a production-hardened creator tools platform whose **public release flagship** is the **AI Captions & Subtitle Generator**—featuring offline speech recognition, **Phonetic Romanized Transliteration** for Indian & global languages, **31 Creator Style Presets**, direct interactive canvas manipulation, adaptive aspect-ratio preview, single-source-of-truth FFmpeg/ASS WYSIWYG export, a dedicated **Support Center**, **Pro Waitlist**, alternating **IST Daily Quotas**, and a server-authorized **Private Admin Dashboard**.  
+> The full **ShortLoom AI Shorts Generator**, **CapCut-style Multi-Track Studio**, **Thumbnail Studio**, **Background Remover**, and **Voice Changer & TTS Templates** remain integrated inside the same codebase behind an authenticated **Private Workspace** gate for internal testing and staged releases.
 
 ---
 
 ## Table of Contents
 
-1. [What ShortLoom Is](#1-what-shortloom-is)
-2. [Problems Before ShortLoom vs. Problems Solved](#2-problems-before-shortloom-vs-problems-solved)
-3. [System Architecture & Data Flow](#3-system-architecture--data-flow)
+1. [Product Evolution & Public vs. Private Scope](#1-product-evolution--public-vs-private-scope)
+2. [Problems Before vs. Problems Solved](#2-problems-before-vs-problems-solved)
+3. [System Architecture & Execution Flow](#3-system-architecture--execution-flow)
 4. [Technology Stack](#4-technology-stack)
-5. [AI Models, Neural Engines & Scraping Stack](#5-ai-models-neural-engines--scraping-stack)
-6. [End-to-End Features & How Every Feature Works](#6-end-to-end-features--how-every-feature-works)
-7. [Studio Editor Shortcuts & Track Controls](#7-studio-editor-shortcuts--track-controls)
-8. [Database Schema & Project Persistence](#8-database-schema--project-persistence)
-9. [Complete Backend REST API Reference](#9-complete-backend-rest-api-reference)
-10. [Configuration, Directory Structure & Running Locally](#10-configuration-directory-structure--running-locally)
+5. [AI Models, Phonetic Transliteration & External APIs](#5-ai-models-phonetic-transliteration--external-apis)
+6. [Flagship Public Product: AI Captions & Subtitle Generator](#6-flagship-public-product-ai-captions--subtitle-generator)
+7. [Production Controls: Upload Limits, Alternating Quotas, Auth, Support & Waitlist](#7-production-controls-upload-limits-alternating-quotas-auth-support--waitlist)
+8. [Private Workspace & Private Administrator Dashboard](#8-private-workspace--private-administrator-dashboard)
+9. [Internal Private Tools (Shorts Generator, Studio, Thumbnail, Background Remover, Voice)](#9-internal-private-tools-shorts-generator-studio-thumbnail-background-remover-voice)
+10. [Studio Editor Shortcuts & Track Controls](#10-studio-editor-shortcuts--track-controls)
+11. [Complete SQLite Database Schema (`shortloom_users.db`)](#11-complete-sqlite-database-schema-shortloom_usersdb)
+12. [Complete Backend REST API Reference](#12-complete-backend-rest-api-reference)
+13. [Configuration, Directory Structure & Running Locally](#13-configuration-directory-structure--running-locally)
+14. [Deployment Readiness & Upcoming Scope](#14-deployment-readiness--upcoming-scope)
 
 ---
 
-## 1. What ShortLoom Is
+## 1. Product Evolution & Public vs. Private Scope
 
-ShortLoom combines **automated highlight extraction**, **computer vision**, **local speech recognition**, **monocular depth estimation**, **FFmpeg GPU/CPU rendering**, a **full browser-based multi-track NLE studio**, and **live trend-backed generative AI** in a single workflow:
+The repository originally began as **ShortLoom** (long-form video / YouTube link → automated highlight extraction → vertical Shorts & metadata). For real-world public launch, the platform was transformed into **EditorsHall** with strict public/private surface isolation:
 
-1. **Ingest:** Upload a local video (`.mp4`, `.avi`, `.mov`, `.mkv`, `.wmv`, `.flv` up to `500 MB`) or paste a **YouTube URL**.
-2. **Analyze & Clip:** Instead of blindly slicing videos by fixed time intervals, `VideoAnalyzer` scores frames using category-aware face/motion weights, PySceneDetect cuts, and Vosk speech pauses to extract up to **5 peak highlight clips (15–55s)**.
-3. **Reframe & Caption:** Automatically reframes into `9:16`, `16:9`, or `1:1` (including optional **Two-Face Split-Screen** for podcasts/interviews), adds the ShortLoom watermark, and optionally runs offline **Vosk** speech-to-text to generate `.vtt` / `.ass` captions burned directly into the clip.
-4. **Edit in Studio:** Any clip opens in **ShortLoom Studio** (`ClipEditorWindow`), a browser editor with undo/redo, draggable captions, multi-track timeline (`Overlays`, `Captions`, `Main Track`, `Audio`), dead-air silence removal, voice studio enhancement, 2D transforms, transitions, Text-Behind-Person, Studio Depth Blur, 3D Frame B-Roll + Blender-style Custom Depth Camera Keyframing, Cover Frame generator, Brand Kits, and 8 interactive Creator Templates.
-5. **Generate Viral Metadata (Gemini + Apify):** Combines the creator's own **"What Does This Video Cover?"** paragraph, Vosk speech transcript, live **Apify** niche hook/hashtag scrapes, and optional **Creator Reference URL** matching inside **Google Gemini / Gemma** models with transparent free-tier rate-limit selection.
+| Surface / Tool | Public Users | Private Workspace (`@private_workspace_required`) | Primary Module(s) |
+| --- | --- | --- | --- |
+| **AI Captions & Subtitle Generator** | **Available (Primary Homepage Tool)** | Available | `CaptionsGeneratorTool.tsx`, `captions_engine.py`, `media_guard.py` |
+| **Account, IST Quota & Pro Waitlist** | **Available** | Available | `App.tsx`, `ProWaitlistModal.tsx` |
+| **Support Center (`/support`) & Ratings** | **Available** | Available + Ticket Management | `SupportCenterPage.tsx`, `CaptionsWelcomeSupportPopup.tsx`, `support_xlsx.py` |
+| **Shorts Generator & Multi-Track Studio** | Marked *Coming Soon* (routes `403`) | **Unlocked** | `App.tsx`, `ClipEditorWindow.tsx`, `Frame3DModal.tsx`, `CustomDepthStudioModal.tsx` |
+| **Thumbnail Creator** | Marked *Coming Soon* (`403`) | **Unlocked** | `ThumbnailStudioTool.tsx`, `thumbnailCanvasRenderer.ts` |
+| **Background Remover & Cutouts** | Marked *Coming Soon* (`403`) | **Unlocked** | `BackgroundRemoverTool.tsx` |
+| **Voice Changer & TTS Templates** | Marked *Coming Soon* (`403`) | **Unlocked** | `VoiceTemplateTool.tsx` |
+| **Document Utilities (PDF / Word)** | Marked *Planned / Coming Soon* | Planned | `ToolsHubPage.tsx` |
+| **Admin Dashboard (`/admin`) & Exports** | Blocked in UI & Backend (`401`/`403`) | **Unlocked (11 Sections)** | `PrivateAdminDashboard.tsx`, `PrivateSupportManager.tsx` |
+
+### Key Public Launch Changes Implemented
+- **Rebrand to EditorsHall:** Updated public navigation, browser metadata, homepage workspace, and logo (`frontend/src/assets/editoshall logo.png`), plus CAK personal welcome announcement branding (`frontend/src/assets/aboutme.png`) in the Captions Studio welcome callout.
+- **Complete Demo Removal:** Disabled `/demo-login` (`404`), removed frontend Demo Login buttons and fake usage numbers (`50` clips, mock stats), replaced `/upgrade-plan` billing toggles (`403 PRO_COMING_SOON`) with the **Pro Waitlist**, and removed client-only `analytics.ts` mocks.
+- **Strict Media Privacy:** UUID filenames are no longer treated as secret capabilities. Both `/static/captions_tool/<filename>` and `/static/clips/<filename>` require authenticated ownership verification (Bearer JWT, `eh_access_session` HttpOnly cookie, or short-lived single-asset `?mt=` JWT) plus active (non-suspended) account status.
 
 ---
 
-## 2. Problems Before ShortLoom vs. Problems Solved
+## 2. Problems Before vs. Problems Solved
 
-| Area | Pain Point Before ShortLoom | How ShortLoom Solves It |
+| Area | Pain Point | How EditorsHall / ShortLoom Solves It |
 | --- | --- | --- |
-| **Highlight Cutting** | Manual scrubbing through 20–60 min videos or naive tools slicing rigid 30-second chunks mid-sentence. | `VideoAnalyzer` detects scene cuts (`PySceneDetect`), speech pauses (`Vosk`), faces, and optical-flow motion, snapping boundaries to natural pauses/cuts. |
-| **Tool Fragmentation** | Creators bounce between 5+ apps: downloader → clipper → caption generator → NLE editor → thumbnail maker → ChatGPT for titles/tags. | Unified end-to-end pipeline: YouTube/Upload → Smart Clips → Full Multi-Track Studio → Cover Picker → Export Modal → Gemini + Apify Metadata Studio. |
-| **Missing B-Roll / Studio Angles** | Talking-head creators forget to shoot cinematic studio B-roll or lack slider/gimbal hardware. | **3D Frame Studio B-Roll** & **Custom Depth** turn any static frame or uploaded studio photo into a 180° 5-layer depth-inpainted parallax video on GPU/CPU without hallucinating fake rooms. |
-| **Vertical Reframing Podcasts** | Cropping 16:9 interviews to 9:16 cuts off speakers sitting on left/right sides. | **Two-Face Split-Screen** (`split_screen`) detects left/right faces and stacks them top/bottom; **Dynamic Face Tracking** smoothly pans the 9:16 crop window across speaker movement. |
-| **Editing Complexity for Beginners** | Non-editors struggle to know how viral Reels/Shorts stack SFX, hooks, bokeh, and progress bars. | **8 Built-In Creator Templates** with interactive **Demo** video previews, step-by-step "Where to find it" instructions, and non-destructive 1-click **Use** insertion at the end of the timeline. |
-| **Generic AI Titles & Hashtags** | AI writes vague metadata because it doesn't know what non-spoken visuals (dance/songs/B-roll) show or what hooks/hashtags trend today. | **Gemini + Apify** fuses (1) user's `"What Does This Video Cover?"` paragraph + (2) Vosk transcript + (3) live **Apify** niche viral hooks & hashtags + (4) optional competitor **Reference URL** style scraping. |
-| **Unexpected API Rate Limits** | Creators hit opaque 429 quota failures with zero visibility into model daily/minute limits. | Dropdown displays exact `RPM | TPM | RPD` limits per Gemini/Gemma model and defaults to an **Auto Quota Cascade** (`gemini-3.5-flash-lite` → `3.1-flash-lite` → `gemma-4-31b-it` → `gemma-4-26b-a4b-it`). |
-| **Multi-Step Downloads & Export Friction** | Clicking download opens raw browser video tabs requiring extra save clicks; silent gaps slow pacing. | **Download Modal** fetches size metadata, supports filename renaming + direct Blob download; **Dead Air** jump-cuts silences via FFmpeg `silencedetect`; **Batch Export Queue** processes Library selections sequentially. |
+| **Regional Speech Captions** | Standard ASR outputs native Indic script (e.g., Telugu `ఇక్కడ ఉన్న ప్రతి ఒక్కరికీ నమస్కారం`), while creators want readable English-letter phonetics without translating meaning away. | **Phonetic Transliteration (Mode A default)** converts speech into natural Romanized pronunciation (`Ekkada Vunna Prathi Okkariki Namaskaram`) while keeping the original spoken audio intact. |
+| **Zero-API-Cost Speech Transcription** | Relying on paid cloud audio APIs makes public free-tier captions financially unsustainable. | Runs **OpenAI Whisper (`small`) locally** on CUDA/CPU + offline Unicode Indic phonetic engine; keeps cloud audio fallback disabled by default (`allow_cloud_asr = 'false'`). |
+| **Preview vs. Export Mismatch (WYSIWYG)** | Browser CSS caption previews often look completely different after FFmpeg renders the MP4. | **Single-Source-of-Truth styling** (`CaptionStyleConfig` + 48 bundled `.ttf` Google Font files in `backend/fonts/`) maps live React canvas positioning, fonts, colors, outlines, box opacity, and karaoke timing directly into ASS / FFmpeg burn-in. |
+| **Rigid Slider Positioning** | Creators have to guess X/Y sliders to avoid Reels/Shorts HUD overlap. | **Interactive Direct Canvas Manipulation** in `CaptionOverlayPreview.tsx` allows clicking, dragging anywhere inside the video frame, resizing via handles, and snapping to center/safe guides. |
+| **Abuse & Unbounded Background Threads** | Public anonymous uploads >90s, parallel requests, or unhandled crashes exhaust disk/GPU and corrupt quotas. | `media_guard.py` enforces `<= 90.0s` (magic bytes + FFmpeg probe + audio stream verification); SQLite locks prevent parallel uploads/jobs; `ThreadPoolExecutor(max_workers=2)` bounds execution with `queued -> processing` recovery on crashes/timeouts. |
+| **Unfair / Easy-to-Bypass Quotas** | Frontend counters reset on refresh or allow burst exhaustion. | **Backend-enforced alternating IST schedule** (`Day 1: 3`, `Day 2: 1`, continuing indefinitely) anchored to user `created_at` in `Asia/Kolkata`, with atomic `quota_reservations` and `Idempotency-Key` protection. |
+| **Internal Highlight Editing (Private)** | Creators also need automated highlight extraction, 2-speaker split framing, 3D parallax B-roll, and trend-backed titles. | Gated inside Private Workspace: `VideoAnalyzer` (faces/motion/PySceneDetect/Vosk), 180° Depth-Anything-V2 B-roll, multi-track studio editor, and Gemini + Apify metadata synthesis. |
 
 ---
 
-## 3. System Architecture & Data Flow
+## 3. System Architecture & Execution Flow
 
 ```mermaid
 flowchart LR
-  UI["React 19 + Vite + Tailwind + Three.js Frontend"] -->|JWT Auth + REST/JSON| API["Flask API Server (backend/server.py)"]
-  API --> DB["SQLite (shortloom_users.db)"]
-  API --> FS["Local Asset Store (uploads/, static/clips, music, sfx, overlays)"]
-  API --> CV["OpenCV + face_recognition + PySceneDetect + SciPy"]
-  API --> STT["Vosk Offline Speech Recognition (EN)"]
-  API --> DEPTH["Depth-Anything-V2 (CUDA/CPU) + PyTorch grid_sample"]
-  API --> FFMPEG["FFmpeg Multi-Pass Compositor & Audio Mixer"]
-  API -->|Live Niche & Ref Scrape| APIFY["Apify Actors API + trend_cache"]
-  API -->|Metadata & Hook Synthesis| GEMINI["Google Gemini / Gemma REST API Cascade"]
+  UI["React 19 + Vite + Tailwind + Three.js Frontend"] -->|JWT + HttpOnly Session Cookie + X-Private-Token| API["Flask API Server (backend/server.py)"]
+  API --> DB["SQLite WAL (backend/shortloom_users.db)"]
+  API --> GUARD["Media Guard (backend/media_guard.py)"]
+  API --> POOL["Bounded Worker Pool (ThreadPoolExecutor max_workers=2)"]
+  POOL --> CAP["Captions Engine (backend/captions_engine.py)"]
+  CAP --> WHISPER["Local OpenAI Whisper (small CUDA/CPU) + Indic Phonetic Engine"]
+  CAP --> FFMPEG["FFmpeg + 48 Bundled Fonts (backend/fonts/) -> ASS Burn-In / SRT / VTT / TXT"]
+  API --> XLSX["Zero-Dependency OOXML Builder (backend/support_xlsx.py)"]
+  API -->|Private Workspace Tools| PRIV["CV / PySceneDetect / Vosk / Depth-Anything-V2 / SAPI5"]
+  API -->|Private AI Studio + Optional Fallback| GEMINI["Google Gemini / Gemma REST Cascade & Apify"]
 ```
 
-### Processing Lifecycle (Upload / YouTube → Studio → Export)
-1. **Auth & Quota Gate:** Every protected route verifies the Bearer JWT via `@token_required` (`HS256`) and checks `_check_user_quota` (`50` free clips / `1000` pro clips) plus per-IP `@rate_limit`.
-2. **Async Background Job Execution:** `/upload` and `/youtube-upload` (with `async: true`) return a `job_id` (`202 Accepted`). Frontend polls `GET /job-status/<job_id>` every second for stage progress (`downloading` → `cropping` → `analyzing` → `clipping` → `metadata` → `completed`).
-3. **Sidecar Project Architecture:** Every generated clip keeps an immutable `base_filename` alongside a mutable `rendered_filename` and a `<base>_proj.json` sidecar storing all timeline segments, cues, styles, overlays, audio tracks, depth settings, and retention bars—enabling non-destructive re-editing, undo/redo snapshots, and repeatable FFmpeg re-renders.
-4. **Live Sync Across Tabs:** Opening the editor (`/?editor=1&clip=...`) launches a standalone Studio tab/window that broadcasts render completion back to the main library/results tab via `BroadcastChannel('shortloom_editor')` and `localStorage`.
+### Public Captions Request & Job Lifecycle
+1. **Authentication & Session:** User authenticates via `/register` or `/login` -> receives `access_token`, `refresh_token`, and HttpOnly `eh_access_session` cookie (for seamless `<video src>` streaming). `/logout` revokes active `jti`s in `revoked_tokens`.
+2. **Pre-Upload & Backend Validation (`/captions-tool/upload`):**
+   - Frontend checks video duration `<= 90s` before uploading.
+   - Backend acquires a per-user row in `upload_locks` (`300s` TTL with renewal), streams upload cleanly, runs `media_guard.validate_uploaded_media_file` (magic container signature, MIME rejection for non-video payloads, FFmpeg duration `<= 90.15s` with `DURATION_MUX_TOLERANCE_SEC`, video+audio stream presence, frame decode check), registers file ownership in `captions_assets`, and releases `upload_locks`.
+3. **Atomic Quota Reservation & Bounded Execution (`/captions-tool/generate`):**
+   - Checks `Idempotency-Key` in `video_jobs` / `quota_reservations` to replay or attach safely without double-charging.
+   - Enforces one active job per user (`409 Conflict` if already queued/processing) and reserves 1 slot atomically against the user's IST alternating limit (`3` or `1`).
+   - Enqueues job in `video_jobs` (`status='queued'`) onto `_CAPTION_JOB_EXECUTOR` (`ThreadPoolExecutor(max_workers=2)`).
+   - Worker checks FFmpeg audio extraction -> Whisper transcription (`get_whisper_model("small")`) -> Phonetic/Original/Translation formatting -> alignment.
+   - `_finalize_video_job_and_quota` enforces **terminal-state immutability** (a timed-out or cancelled job cannot later be overwritten to `completed` or consume released quota).
+4. **Live Edit & Single-Source-of-Truth Export (`/captions-tool/export`):**
+   - User previews/drags/resizes captions over dynamic aspect ratios (`Original`, `9:16`, `16:9`, `1:1`, `4:5`) in `CaptionsGeneratorTool.tsx` + `CaptionOverlayPreview.tsx`.
+   - Exporting MP4 invokes `captions_engine.burn_captions_video` (with subprocess timeout, partial export cleanup on error/cancel, original audio stream preserved, and ownership recorded in `captions_assets`).
+   - Also supports `.srt`, `.vtt`, plain `.txt`, and Romanized `.txt` exports.
 
 ---
 
 ## 4. Technology Stack
 
-### Backend (`backend/server.py`, `backend/requirements.txt`)
-- **Web & Security:** Python 3, **Flask**, **Flask-CORS**, **Werkzeug** (`generate_password_hash` / `check_password_hash`, `secure_filename`), **PyJWT**, `python-dotenv`, SQLite3 (`PRAGMA busy_timeout = 30000`).
-- **Video, Vision & Audio Engines:**
-  - **OpenCV (`cv2`)**: Haar Cascade face detection, Lukas-Kanade optical flow (`calcOpticalFlowPyrLK`), Laplacian sharpness, bilateral depth filtering, Telea disocclusion inpainting (`INPAINT_TELEA`), `cv2.remap` fallback.
-  - **MoviePy (`VideoFileClip`, `ImageClip`, `CompositeVideoClip`)**: Base clip trimming & watermark compositing.
-  - **FFmpeg (`imageio-ffmpeg` / system `ffmpeg`)**: Audio extraction, `silencedetect`, multi-segment trim/speed (`setpts`, `atempo`), `xfade`/`acrossfade` transitions, 2D pan/zoom/rotate, dynamic piecewise-linear face-tracking crop, Blur-Fill background, ASS subtitle burning, `loudnorm` + compressor voice enhance, `sidechaincompress` ducking, audio mix (`amix`), PNG/video overlays, progress bar (`drawbox`) & audio waveform (`showwaves`).
-  - **PySceneDetect (`VideoManager`, `SceneManager`, `ContentDetector`)**: Shot-boundary detection.
-  - **Pillow (`PIL`)**: RGBA text callouts/badges, Text-Behind-Person layers, cover thumbnails, synthesized template frames.
-  - **SciPy (`scipy.signal.find_peaks`) & NumPy**: Signal smoothing, peak selection, array math, WAV synthesis for the 6-SFX pack.
-  - **PyTorch (`torch`, `torch.nn.functional.grid_sample`) & HuggingFace `transformers`**: GPU/CPU bicubic 5-layer 3D parallax rendering & local neural depth inference.
-  - **`yt-dlp`**: Multi-client YouTube ingestion (`android_vr`, `tv`, `ios`, `android`, `web`) + metadata fallback.
-  - **`face_recognition`**, **`spaCy` (`en_core_web_sm`)**, **`Vosk` (`vosk-model-small-en-us-0.15`)**, **`googletrans`**, **`requests`**.
+### Backend (`backend/`)
+- **Web, Auth & Security:** Python 3, **Flask**, **Flask-CORS** (`supports_credentials=True`, headers `Content-Type`, `Authorization`, `X-Private-Token`, `Idempotency-Key`), **Werkzeug** (`generate_password_hash` / `check_password_hash`, `secure_filename`), **PyJWT** (`HS256`), `python-dotenv`, **SQLite3** (WAL mode / `timeout=30.0`), `concurrent.futures.ThreadPoolExecutor`.
+- **Captions, Speech & Fonts:**
+  - **OpenAI Whisper (`small`)** on PyTorch CUDA/CPU (`captions_engine.py`)
+  - **FFmpeg (`imageio-ffmpeg` / system `ffmpeg`)**: 16kHz mono WAV extraction, `ffprobe`-style probing, aspect-ratio pad/crop/blur-fill, ASS subtitle burn-in (`timeout=120s`/`180s`/`300s`).
+  - **48 Local `.ttf` Fonts (`backend/fonts/`)**: `Anton`, `Archivo Black`, `Barlow Condensed`, `Bebas Neue`, `DM Sans`, `Inter`, `League Spartan`, `Montserrat`, `Orbitron`, `Oswald`, `Outfit`, `Playfair Display`, `Poppins`, `Roboto`, `Space Grotesk`.
+- **Validation & Reporting:** `media_guard.py` (binary magic bytes + OpenCV + FFmpeg), `support_xlsx.py` (pure-Python ZIP/XML OOXML `.xlsx` generator with formula-injection sanitization).
+- **Internal / Private Studio Engines:** **OpenCV (`cv2`)**, **MoviePy**, **PySceneDetect**, **`face_recognition`**, **Vosk (`vosk-model-small-en-us-0.15`)**, **Depth-Anything-V2 (`transformers` + `torch.nn.functional.grid_sample`)**, **Pillow (`PIL`)**, **SciPy**, **spaCy (`en_core_web_sm`)**, **`yt-dlp`**, **`googletrans`**, Windows SAPI5 TTS (`voice-changer`).
 
 ### Frontend (`frontend/package.json`)
-- **Core:** **React 19** (`19.1.0`), **Vite 6** (`6.3.5`), **Tailwind CSS 3**, TypeScript/TSX.
-- **3D & UI Libraries:** **Three.js** (`^0.187.0` + `@types/three` for the Blender-style 180° Custom Depth viewport), **Lucide React** (`lucide-react`), **React Icons** (`react-icons`), **Framer Motion** (`framer-motion`), **React Draggable** (`react-draggable`), **Axios**.
+- **Core:** **React 19** (`^19.1.0`), **Vite 6** (`^6.3.5`), **Tailwind CSS 3** (`^3.4.17`), TypeScript/TSX.
+- **UI, Animation & 3D:** **Lucide React** (`^0.511.0`), **Framer Motion** (`^12.23.12`), **React Draggable** (`^4.5.0`), **React Icons** (`^5.5.0`), **Three.js** (`^0.187.0` + `@types/three` for Custom Depth 3D studio), **Axios** (`^1.11.0`).
 
 ---
 
-## 5. AI Models, Neural Engines & Scraping Stack
+## 5. AI Models, Phonetic Transliteration & External APIs
 
-### A. Generative Text & Metadata Models (Gemini + Gemma Cascade)
-Configured in `backend/server.py` (`AI_MODEL_CATALOG`) and `frontend/src/types/ai.ts` (`DEFAULT_AI_MODELS`), using `GEMINI_API_KEY` against `https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent`:
+### A. Public Captions ASR & Transliteration Strategy (`ALLOW_CLOUD_ASR=false` Default)
+- **Local Primary ASR (`captions_engine.py`):** Loads OpenAI Whisper `small` once under thread locks (`_whisper_load_lock` / `_whisper_infer_lock`), auto-selecting CUDA when available. Produces word-level/segment timestamps with zero external per-minute API cost.
+- **Three Distinct Caption Modes:**
+  - **Mode A — Phonetic Transliteration (Default):** Converts non-Latin speech into readable Romanized phonetic spelling preserving spoken pronunciation (without diacritics like `ā/ṭ/ṇ` and without translating meaning). Includes offline script tables for **Telugu, Hindi, Marathi, Tamil, Kannada, Malayalam, Bengali, Gujarati, Punjabi**, plus optional Gemini phonetic polish when `allow_cloud_asr` / `GEMINI_API_KEY` are explicitly permitted.
+  - **Mode B — Original Native Script:** Displays transcription in the native writing system (e.g., Telugu, Devanagari, Tamil, etc.).
+  - **Mode C — Translation Subtitles:** Translates speech into the chosen target subtitle language.
+- **17 Language Selectors Supported (`SUPPORTED_CAPTION_LANGUAGES`):** `auto`, `te`, `hi`, `ta`, `kn`, `ml`, `mr`, `bn`, `gu`, `pa`, `en`, `es`, `fr`, `de`, `ja`, `ko`, `ar`.
+- **Cloud ASR Isolation:** `allow_cloud_asr` in `app_settings` defaults to `'false'` so `/captions-tool/generate` and `/captions-tool/regenerate-segment` run purely locally unless an admin explicitly turns cloud fallback on (`cloud_asr_fn = _call_gemini_audio_json if _is_runtime_setting_true('allow_cloud_asr', False) else None`).
 
-| Model ID | Display Tier | Limits (`RPM / TPM / RPD`) | Notes |
-| --- | --- | --- | --- |
-| `auto` | **Free Cascade (Recommended)** | `30 RPM \| 250K TPM \| 15,400+ RPD` | Cascades automatically on HTTP `429/500/503/404`, timeout, or invalid JSON: `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemma-4-31b-it` → `gemma-4-26b-a4b-it` → `gemini-2.5-flash-lite`. |
-| `gemini-3.5-flash-lite` | Free Fast | `15 RPM \| 250K TPM \| 500 RPD` | Fast response + native `responseMimeType: "application/json"`. |
-| `gemini-3.1-flash-lite` | Free Fast | `15 RPM \| 250K TPM \| 500 RPD` | High-quota fast backup (`application/json`). |
-| `gemma-4-31b-it` | Free Bulk | `30 RPM \| 16K TPM \| 14.4K RPD` | Massive daily cap; `_extract_gemini_response_text` skips `thought` parts and omits `responseMimeType` for compatibility. |
-| `gemma-4-26b-a4b-it` | Free Bulk | `30 RPM \| 16K TPM \| 14.4K RPD` | Massive daily cap MoE fallback. |
-| `gemini-3-flash-preview` | Free Low-Cap | `5 RPM \| 250K TPM \| 20 RPD` | Flagship quality with strict 20 RPD limit (only invoked when explicitly chosen). |
-| `gemini-2.5-flash-lite` | Free Low-Cap | `10 RPM \| 250K TPM \| 20 RPD` | Legacy lite fallback. |
-
-- **Legacy / Fallback Metadata Layer:** If `GEMINI_API_KEY` is absent or all Gemini/Gemma models fail, `generate_ai_content` checks HuggingFace Inference (`HUGGING_FACE_API_KEY` via `mistralai/Mistral-7B-Instruct-v0.2`), and finally drops back cleanly to spaCy noun extraction + deterministic templates (`deterministic-fallback`) + YouTube Autocomplete (`suggestqueries.google.com`).
-
-### B. Live Trend & Competitor Scraping (Apify Actors)
-Powered by `APIFY_API_TOKEN` via Apify's synchronous dataset endpoint (`https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items`) with SQLite `trend_cache`:
-
-1. **Live Viral Hook & Hashtag Intelligence (`_fetch_apify_niche_trends` — 6h SQLite cache):**
-   - **YouTube Shorts:** `streamers~youtube-scraper` (`searchQueries`, `maxResultsShorts: 6`) → extracts top performing short titles/hooks, views, likes, authors, and co-occurring hashtags.
-   - **TikTok:** `clockworks~tiktok-hashtag-scraper` (`hashtags`, `resultsPerPage: 8`).
-   - **Instagram Reels:** `apify~instagram-hashtag-scraper` (`hashtags`, `resultsType: "reels"`, `resultsLimit: 8`).
-   - Falls back to Google/YouTube Autocomplete (`fetch_trending_keywords`) if Apify returns empty or token is unset.
-2. **Creator / Reference Style Matching (`_scrape_apify_reference_video` — 12h SQLite cache):**
-   - Auto-detects URL platform:
-     - YouTube (`streamers~youtube-scraper` with `startUrls`, plus **`yt_dlp` metadata-only fallback** if Apify yields nothing)
-     - Instagram (`apify~instagram-reel-scraper` with `username: [ref_url]`)
-     - TikTok (`clockworks~tiktok-scraper` with `postURLs: [ref_url]`)
-   - Extracts reference `title`, `caption_preview`, `hashtags`, `author`, `views`, `likes`, and `style_summary` (question hooks, pipe dividers, CTA phrases like subscribe/comment/save/follow) so Gemini mirrors the structural format on the user's own clip content.
-
-### C. Local Computer Vision, Speech & Depth Models
-- **Vosk (`vosk-model-small-en-us-0.15`):** Offline thread-safe English speech recognizer producing word-level `{word, start, end}` timestamps for captions, karaoke highlight, text-based clip cutting, speech pause boundary snapping, and AI transcript context (captured in-memory even if burned captions are toggled OFF).
-- **Depth-Anything-V2 (`_load_neural_depth_pipeline`):** Loaded strictly from local HuggingFace cache (`HF_HUB_OFFLINE=1`, `local_files_only=True`) in priority order:
-  1. `depth-anything/Depth-Anything-V2-Base-hf`
-  2. `depth-anything/Depth-Anything-V2-Small-hf`
-  3. `LiheYoung/depth-anything-small-hf`
-  Runs on `CUDA` (`cuda:0`, e.g., RTX 2050) if available, otherwise CPU, refined with bilateral filtering (`cv2.bilateralFilter`), and gracefully degrades to **OpenCV Structure Heuristic** (Sobel gradients + radial/vertical prior + Haar face blob) if weights are not cached locally.
-- **spaCy (`en_core_web_sm`):** Extracts `NOUN`/`PROPN` lemmas from transcripts for keyword fallback.
-- **OpenCV Haar Cascade (`haarcascade_frontalface_default.xml`) & Optical Flow:** Drives content scoring, face-tracking vertical crop, and two-speaker detection.
+### B. Private Metadata & Depth AI Models (Internal / Private Workspace)
+- **Gemini + Gemma Cascade (`AI_MODEL_CATALOG` / `frontend/src/types/ai.ts`):** `auto` cascade across `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemma-4-31b-it`, `gemma-4-26b-a4b-it`, `gemini-2.5-flash-lite`, plus optional `gemini-3-flash-preview`.
+- **Apify Live Trends (`trend_cache`):** YouTube Shorts (`streamers~youtube-scraper`), TikTok (`clockworks~tiktok-hashtag-scraper`), Instagram Reels (`apify~instagram-hashtag-scraper`), and Reference URL matching.
+- **Depth-Anything-V2 (`_load_neural_depth_pipeline`):** Strict offline local cache load (`Depth-Anything-V2-Base-hf` / `Small-hf`) for 3D parallax B-Roll, Background Remover matte, and Text-Behind-Person.
 
 ---
 
-## 6. End-to-End Features & How Every Feature Works
+## 6. Flagship Public Product: AI Captions & Subtitle Generator
 
-### 6.1 Authentication, Quotas & Navigation
-- **JWT Auth (`AuthSplitScreen.tsx`, `/register`, `/login`, `/refresh-token`):** Password hashing with Werkzeug, `HS256` access & refresh tokens (`auth.ts` `makeAuthenticatedRequest` auto-refreshes tokens on expiry), forgot/reset 6-digit password reset codes (`password_resets` table).
-- **Account Plans & Rate Limiting:** Free (`50` clips) and Pro (`1000` clips) quotas checked on `/upload` and `/youtube-upload`; interactive upgrade toggle in **Account & Usage** modal; thread-safe sliding-window per-IP rate limiting (`@rate_limit`).
+Located in [CaptionsGeneratorTool.tsx](file:///C:/Users/ANIL%20KUMAR/OneDrive/Desktop/shortloom/frontend/src/components/CaptionsGeneratorTool.tsx) + [captions_engine.py](file:///C:/Users/ANIL%20KUMAR/OneDrive/Desktop/shortloom/backend/captions_engine.py):
 
-### 6.2 Ingestion & Content-Aware Clipping
-- **File Upload (`/upload`) & YouTube Import (`/youtube-upload`):** Multi-client `yt_dlp` fallback sequence downloads YouTube videos safely; both feed `_generate_clips_from_video`.
-- **Pre-Processing Modal (`VideoProcessingOptions` in `App.tsx`):**
-  - Sentiment focus (`Happy`, `Funny`, `Emotional`, or overall quality)
-  - Aspect ratio (`9:16`, `16:9`, `1:1`) & Quality (`720p`, `1080p`, `4k`)
-  - **Two-Face Split-Screen Crop** (`9:16` podcast/interview stacked framing via `_detect_two_subjects_centers` & `_build_split_screen_filter`)
-  - **Add English Captions** toggle (Vosk speech-to-text + burned ASS subtitles)
-  - **Content Category** (`education`, `dance`, `songs`, `comedy`, `tech`, `vlog`, `gaming`, `fitness`, `general`) + **Target Platform** (`youtube`, `instagram`, `tiktok`) + **Topic Hint**
-  - **"What Does This Video Cover?"** paragraph textarea (`videoContext`) — essential when the clip is dance, music, product showcase, or B-roll with sparse speech
-  - **Gemini Model Selector** displaying exact `RPM | TPM | RPD` limits + **Writing Tone** (`viral`, `educational`, `storytelling`, `funny`, `inspirational`)
-  - **Live Viral Hook & Hashtag Intelligence (Apify)** toggle + **"Fetch Live Trends"** preview card
-  - **Creator / Reference Style URL** input + **"Inspect Reference"** preview badge.
-- **Smart Highlight Extraction (`VideoAnalyzer`):** Samples 4 frames/sec, computes weighted score (`face_weight=1.3` for talking/edu/comedy/vlog; `motion_weight=1.6` for dance/songs/gaming/fitness + Laplacian sharpness + brightness/contrast score), smooths scores, picks peaks with `scipy.signal.find_peaks`, and snaps clip starts/ends within ±5–6s to nearest PySceneDetect scene cut or Vosk 0.45s+ speech pause.
-
-### 6.3 Post-Generation Cards, AI Metadata Studio & Library
-- **Enhanced Clip Cards (`EnhancedGeneratedShorts.tsx`):**
-  - Inline video preview player, engagement breakdown (`Est. Views`, `Est. Likes`, `Est. Shares`, `Score`), **Edit in Studio** button (opens `/?editor=1&clip=...`), **Download** modal button, **Share**, **Delete**, and **Select** checkbox in Library.
-  - Shows **AI Model badge**, **Apify Trends badge**, **Ref Matched badge**, **3 interactive A/B Title pills** (click to switch & save immediately), **On-Screen 0–3s Hook** pill, **Copy All**, **Trending Hashtags** (click individual or all), and **Pinned Comment CTA**.
-- **AI Metadata & Apify Trends Studio (`AIMetadataStudioModal.tsx`):**
-  - Opened via **AI Studio / Regenerate** on any clip card. Edit `videoContext`, `category`, `platform`, `topicHint`, `tone`, `aiModel` (with limits), `referenceUrl`, trigger **Refresh Live Trends**, append clickable trend hashtags, run **Generate with Gemini + Apify** (`POST /generate-metadata`, auto-reading project `cues` or Vosk transcript if missing), fine-tune fields inline, and **Save Metadata** (`PATCH /clips/<id>/metadata`).
-- **Download Modal (`DownloadModal.tsx`):** Probes video byte size via `HEAD`, shows duration/aspect/dimensions/captions/music status, supports live filename renaming, Copy Link, and direct Blob download.
-- **My Library & Batch Export Queue (`App.tsx`):** Lists all persisted clips from `/my-clips` with **Select All**, target batch aspect override (`Keep`, `9:16`, `16:9`, `1:1`), **Voice Enhance**, and **Auto-Zoom** queue rendering via sequential `/render-clip` calls.
-
-### 6.4 ShortLoom Studio Editor (`ClipEditorWindow.tsx`)
-A CapCut-inspired 3-pane Cinema Workspace (`Script`, `Presets`, `Filters`, `Audio`, `Text`, `Media` tabs + center live canvas preview + right `Style`/`Clip & Cut`/`Position` inspector + resizable multi-track timeline):
-
-1. **Captions & Script Tab:**
-   - **Auto Captions (EN)** button (`/transcribe-clip` via Vosk), manual cue add/edit/delete, word-count/timing inspection, and **Text-Based Video Cutting** (delete a cue's speech segment directly from the video timeline).
-2. **Presets & Brand Kits Tab:**
-   - 4 quick caption presets (`Classic`, `Bold Pop`, `Karaoke` word highlight, `Box Pill`), full typography controls (font family, size, text/highlight/outline/box colors, stroke width, box opacity, bold/italic/underline/uppercase, alignment, caption animation: `none`/`pop`/`fade`/`karaoke`), draggable on-canvas caption positioning, plus **Saved Brand Kits** (`/brand-kits` — saves font/colors/caption style/hook banner/watermark preset per user).
-3. **Filters, Framing, Depth & Retention Tab (`filters`):**
-   - Look presets (`Original`, `Warm`, `Cool`, `Vivid`, `Cinema`, `B&W`) + Brightness, Contrast, Saturation sliders.
-   - **Aspect Ratio & Framing:** `9:16`, `16:9`, `1:1`; **Cover** vs. **Blur-Fill** (`_build_blur_fill_filter`) fit mode; **Speaker Framing Layout** (`Auto`, `Face Tracking`, `2-Face Split`).
-   - **Studio Background Bokeh (`depthBlur` + `depthThreshold`):** Depth-Anything-V2 live preview + graduated background blur pass during render.
-   - **Retention Auto-Zoom:** Periodic 5-second punch-in zoom cycle.
-   - **Viral Retention Overlays:** Configurable top/bottom **Completion Progress Bar** (`drawbox`) and live **Audio Waveform Visualizer** (`showwaves` overlaid via FFmpeg).
-   - **Safe Zones Overlay:** Toggle TikTok / Reels / Shorts HUD guide overlay on canvas preview.
-4. **Audio Tab (`audio`):**
-   - Master clip volume slider, **1-Click Voice Studio Enhance** (`highpass=f=85`, `acompressor`, `loudnorm=I=-14:TP=-1.5:LRA=11`), **Auto-Duck Music** (`sidechaincompress`).
-   - **Background Music Upload** (`/upload-bg-music`, `.mp3/.wav/.m4a/.aac/.ogg`) + interactive **Audio Track** clips with independent segment selection, split (`Ctrl+B` when audio track selected), delete (`Delete`), start/end trim, volume, **Fade In**, and **Fade Out**.
-   - **Built-in Royalty-Free SFX Pack (6 synthesized WAVs in `static/sfx/`):** `Fast Whoosh` (`0.55s`), `Bubble Pop` (`0.22s`), `Tension Riser` (`1.35s`), `Sparkle Ding` (`0.70s`), `Camera Shutter` (`0.28s`), `Sub Bass Hit` (`0.85s`) — drop directly at the playhead onto the Audio Track.
-5. **Text & AI Hook Tab (`text`):**
-   - **AI Hook & Tags (Gemini + Apify):** Uses live timeline `cues` + optional clip description + model selector + reference URL to generate hook lines, titles, and hashtags right inside the editor with 1-click **"Use as Banner"** and **"Use Behind Person"**.
-   - **Opening Hook Banner (0–3.5s):** Customizable headline, background color, and text color rendered cleanly via ASS.
-   - **Text Behind Person (AI Depth):** Places bold background lettering behind the foreground speaker using Depth-Anything-V2 masks (`/estimate-depth-mask` for real-time layered preview; `_apply_depth_compositing_pass` with keyframe depth EMA smoothing on render) with configurable start/end timing, vertical Y%, font size, color, and opacity.
-   - **Independent Text Callouts & Stickers Track:** Add/drag/style custom `pill`, `callout`, `neon`, or `plain` overlays on the Overlays timeline track (`/render-clip` composites Pillow-rendered RGBA PNGs via FFmpeg `overlay`).
-6. **Media & B-Roll Tab (`media`) + Modals:**
-   - **Upload Overlay Media (`/upload-overlay`):** Layer draggable PNG/JPG/WEBP/GIF/MP4/MOV/WEBM stickers or PiP videos onto the Overlays track.
-   - **Freeze Frame (`/create-freeze-frame`):** Captures the exact playhead frame into a 0.4–5.0s static MP4 segment inserted on the Main Track.
-   - **Dead Air Silence Removal (`/detect-silences`):** Uses FFmpeg `silencedetect` (`-34dB`, `min_silence=0.35s`) to auto-slice main track segments around pauses.
-   - **3D Frame Studio B-Roll (`Frame3DModal.tsx`):** Captures the current video frame or accepts any uploaded studio photo; runs `/estimate-depth-map` (`Depth-Anything-V2`); provides real-time interactive mouse-tilt 3D parallax preview on HTML5 Canvas; lets user toggle the Inferno depth map heatmap; offers 4 camera motions (`Studio Orbit`, `3D Push-In`, `Wide Curved Arc`, `Handheld Parallax`), Angle Sweep (`±45°`), Depth Pop, DoF Bokeh Blur, Duration, Ratio, `1080p`/`720p`, `60 FPS`/`30 FPS`, and renders via CUDA `F.grid_sample(..., mode='bicubic')` + 5 Telea-inpainted depth layers (`/generate-3d-frame`), inserting at playhead or appending to end.
-   - **Custom Depth Studio (`CustomDepthStudioModal.tsx`):** Blender-inspired 3D viewport built with **Three.js** (`WebGLRenderer`, 3D scene grid, interactive Studio Mesh displaced by real depth map, 3D Camera wireframe frustum, X/Y/Z axis gizmos, viewport presets `Perspective`/`Front`/`Top`/`Left`/`Right`/`Camera View`). Supports adding/editing multi-keyframe 180° camera paths (`locX`, `locY`, `locZ`, `rotX`, `rotY`, `rotZ`, `fov` mm, `smooth` cosine vs. `linear` easing), 4 instant path templates (`Left -> Right Pan`, `Top-Down Reveal`, `Hero Low Rise`, `Orbit + Dolly`), scrubbing & real-time playback inside the 3D scene, and direct FFmpeg/CUDA MP4 export via `/generate-3d-frame`.
-   - **Creator Template Library (`TemplateLibraryModal.tsx`):** 8 categorized templates (`AI Depth Hook`, `Podcast Split + Wave`, `3s Flash Hook Intro`, `Explainer PiP Callout`, `Freeze Frame Whip Cut`, `Cinema Studio Bokeh`, `Viral Quote + Progress`, `Follow CTA Outro`). Each offers **Demo** (live synthesized MP4 preview from `/templates/<id>/asset` + 4 step-by-step instructions showing exact UI controls) and **Use** (appends template video + SFX + overlay + retention/depth/split settings cleanly to the right of existing timeline clips without overwriting user footage).
-   - **Cover / Thumbnail Frame Picker (`ThumbnailModal.tsx`, `/generate-thumbnail`):** Captures playhead frame and composites styled bold cover headline + accent bar into downloadable JPG.
+1. **Welcome Support Callout (`CaptionsWelcomeSupportPopup.tsx`):** Glassmorphism onboarding popup pointing toward the top-right **Support** button with **Developed by CAK** circular branding (`aboutme.png`), product pricing promise, auto-fade dismissal, and session persistence.
+2. **Video Upload & Media Validation:** Drag-and-drop or browse (`.mp4`, `.mov`, `.webm`, `.avi`, `.mkv`), displaying duration/resolution/size, client-side `<= 90s` block, single-upload lock UI, and backend `media_guard.py` verification.
+3. **31 Creator Style Presets + Searchable Library (`captionPresets.ts`, `CaptionPresetsLibraryModal.tsx`):**
+   - Organized across categories (`Viral & Social Media`, `Podcast & Interview`, `Reels & Shorts`, `Educational & Tutorials`, `Cinematic & Documentary`, `Gaming & Streaming`, `Minimal & Professional`, `Creative & Experimental`, `Typography & Motion`).
+   - Includes *MrBeast Impact*, *Hormozi Bold*, *TikTok Dynamic Pop*, *Alex Podcast Pro*, *Neon Karaoke*, *Netflix Documentary*, *Gaming Neon HUD*, etc., with search, favorites, and recently-used tracking.
+4. **Dynamic Aspect-Ratio Preview & Direct Canvas Manipulation (`CaptionOverlayPreview.tsx`):**
+   - Switch between `Original`, `9:16`, `16:9`, `1:1`, `4:5` (with Blur-Fill or crop/fit preview).
+   - Hover/select caption box directly on the video canvas; drag to any `(xPercent, yPercent)` position; resize width/scale with corner & edge handles; snap to horizontal/vertical center and safe zones; apply edits to single segments or all cues.
+5. **Interactive Transcript & Timeline Editor + Precision Controls (`PremiumSlider.tsx`):**
+   - Edit cue text, adjust start/end timestamps, split/merge segments, convert mode (`POST /captions-tool/convert-mode`), regenerate individual segments (`POST /captions-tool/regenerate-segment`), cancel active jobs (`POST /captions-tool/cancel/<job_id>`), and customize typography, stroke, shadow, pill background, animations (`pop`, `bounce`, `fade`, `slide`, `pulse`, `glitch`, `scale-in`, `karaoke`, `arcade`), and word highlighting.
+6. **Multi-Format Export:** Burned MP4 preserving original audio and matching preview layout pixel-for-pixel, plus `.srt`, `.vtt`, native `.txt`, and Romanized `.txt`.
 
 ---
 
-## 7. Studio Editor Shortcuts & Track Controls
+## 7. Production Controls: Upload Limits, Alternating Quotas, Auth, Support & Waitlist
+
+### A. Strict Upload & Concurrency Protections (`media_guard.py`, `server.py`)
+- **90-Second Hard Limit:** Both frontend and backend reject videos `> 90s` (`MAX_CAPTION_DURATION_SEC = 90.0`, `DURATION_MUX_TOLERANCE_SEC = 0.15` for AAC mux padding on exact 90.0s files).
+- **Container & Stream Validation:** Rejects empty files, spoofed extensions/magic headers (PDF/PNG/JPG/ZIP/HTML/EXE), missing audio streams, corrupted payloads, and undecodable frames; supports variable & unusual FPS cleanly.
+- **Per-User Concurrency Locks:** Only 1 active upload (`upload_locks`, `300s` TTL with renewal) and 1 active caption generation job per user at a time; parallel attempts receive `409 Conflict`.
+
+### B. Alternating IST Daily Quota (`Asia/Kolkata`)
+- **Alternating Schedule:** Anchored per user to `users.created_at` converted to `Asia/Kolkata` calendar dates:
+  - **Day 1, Day 3, Day 5, ... (`FREE_DAY_ODD_QUOTA = 3`)**: `3` generations/day.
+  - **Day 2, Day 4, Day 6, ... (`FREE_DAY_EVEN_QUOTA = 1`)**: `1` generation/day.
+- **Atomic Reservation & Idempotency:** `/captions-tool/generate` atomically creates a `quota_reservations` row (`status='reserved'`) before starting work. Successful completion marks it `consumed`; cancellation, timeout, or failure marks it `released` without charging the user. Duplicate `Idempotency-Key` submissions do not double-charge.
+- **Account & Usage UI (`App.tsx`):** Shows `user_id`, `account_status`, `email_verified`, `plan`, active `Day N` quota (`used / daily_limit`), remaining slots, and IST midnight reset notice fetched directly from `GET /auth/me`.
+
+### C. Authentication, Verification & Suspension (`server.py`, `AuthSplitScreen.tsx`)
+- **Full Persistent Account Record:** `users` stores `user_id` (`usr_...`), `email`, `full_name`, salted Werkzeug `password_hash`, `created_at`, `last_login_at`, `last_activity_at`, `account_status` (`Active` / `Suspended`), `email_verified`, `email_verified_at`, `plan`, `clips_generated`, and `token_version`.
+- **OTP & Password Reset Hardening:** Codes are stored hashed (`code_hash`), expire cleanly, enforce **5-attempt lockout** (`failed_attempts`), enforce single-use, and increment `token_version` on password reset to revoke old JWTs. Without `SMTP_HOST` configured, email verification endpoints report truthful `503` unavailability unless dev flags are explicitly enabled.
+- **Revocation & Suspension Enforcement:** `POST /logout` records token `jti` in `revoked_tokens`; `@token_required` and `@media_access_required` verify active status and `token_version`, immediately blocking suspended accounts (`403 ACCOUNT_SUSPENDED`).
+
+### D. Support Center & Pro Waitlist (`SupportCenterPage.tsx`, `ProWaitlistModal.tsx`, `support_xlsx.py`)
+- **Support Center (`/support`):** Structured ticket form (categories like *Caption Synchronization Issue*, *Incomplete Captions*, *Language or Transliteration Issue*, *Report a Bug*, *Feature Request*, duplicate deduplication `dedup_hash`, optional validated screenshot attachment, required consent) + standalone **5-Star Feedback Rating** (`StarRating.tsx` -> `platform_ratings`).
+- **Pro Waitlist (`ProWaitlistModal.tsx`):** Clicking **Upgrade to Pro** opens *"Pro Plans Are Coming Soon!"* — prefills the authenticated user's email, captures optional name, desired Pro features, and explicit consent into `pro_waitlist` with unique constraint preventing duplicate signups (returns `WL-...` ID). Zero fake payments or billing endpoints exist.
+- **Admin Excel (`.xlsx`) & CSV Exports (`support_xlsx.py`):** Zero-dependency OOXML generator builds formatted multi-sheet Excel workbooks (`Support Tickets & Feedback`, `Pro Waitlist`) with formula-injection protection (`=`, `+`, `-`, `@` escaped).
+
+---
+
+## 8. Private Workspace & Private Administrator Dashboard
+
+### A. Private Workspace Gate (`PrivateWorkspaceAuthModal.tsx`, `server.py`)
+- Accessible discreetly via the footer **Private Workspace** link (hidden from public primary navigation).
+- `POST /private-workspace/login` validates credentials using timing-safe hash comparison against server env `PRIVATE_WORKSPACE_PASSWORD_HASH` (or fallback dev `PRIVATE_WORKSPACE_PASSWORD`), enforces rate limiting (`429`), sets a signed HttpOnly cookie, and returns `X-Private-Token` for API calls.
+- Never stores passwords or hashes in frontend code, HTML, localStorage, or public API responses.
+
+### B. Private Administrator Dashboard (`/admin`, `PrivateAdminDashboard.tsx`)
+Protected in both React (`effectiveView === 'admin' && privateAuthorized`) and backend (`@token_required` + `@private_workspace_required` across all `/admin/*` & `/support/admin/*` routes). Comprises **11 live SQLite-backed sections**:
+
+1. **Overview:** Live totals for registered users, today's signups/active users (IST), suspended accounts, video jobs, completion/failure counts, open support tickets, Pro waitlist count, average user rating, and average job duration.
+2. **Analytics (`GET /admin/analytics`):** Multi-day trends (`7`/`14`/`30` days) across registrations, jobs, completions/failures, and feature usage.
+3. **Users (`GET /admin/users`, `PATCH /admin/users/<user_id>`):** Search/filter users cleanly (no password hashes exposed) and Suspend / Reactivate accounts (immediately invalidating sessions and media access).
+4. **Video Generation (`GET /admin/jobs`, `POST /admin/jobs/<job_id>/recover`):** Inspect `queued`/`processing`/`completed`/`failed`/`cancelled` jobs and manually recover stuck jobs while releasing reserved quotas cleanly.
+5. **Usage & Quotas (`GET /admin/quotas`):** Live IST daily ledger per user showing Day number, alternating limit, reserved/consumed slots, and remaining quota.
+6. **Support & Complaints (`PrivateSupportManager.tsx`):** Search/filter `support_tickets`, download user attachments, update ticket status/internal notes, and export filtered CSV or `.xlsx`.
+7. **Pro Waitlist (`PrivateSupportManager.tsx`):** Search/filter waitlist signups by email/date/status, update status/notes, and export CSV or `.xlsx`.
+8. **Feedback & Ratings:** View average ratings breakdown and feedback comments from `platform_ratings`.
+9. **Database Management (`GET /admin/database`, `POST /admin/database/cleanup`):** Allow-listed table row counts, SQLite DB + WAL disk size, orphaned file metrics, and one-click maintenance sweep (`_run_maintenance_sweep`) respecting active jobs and upload locks.
+10. **System Health (`GET /admin/system-health`):** Python version, SQLite journal mode, CUDA GPU & VRAM availability, FFmpeg path, cached Whisper `small.pt` status, disk free/total, active worker jobs/upload locks, and `ALLOW_CLOUD_ASR` status.
+11. **Application Settings (`GET/PATCH /admin/settings`):** Honest split between read-only **Locked Launch Policy** settings (`max_upload_duration_sec = 90`, `free_day_odd_quota = 3`, `free_day_even_quota = 1`) and **Enforced Live** operational toggles (`allow_cloud_asr`, `waitlist_enabled`, `support_enabled`, `job_timeout_sec` clamped `60..1800s`).
+
+---
+
+## 9. Internal Private Tools (Shorts Generator, Studio, Thumbnail, Background Remover, Voice)
+
+All original creative tools remain operational inside the authenticated Private Workspace (hidden and backend-blocked for public users):
+
+- **AI Shorts Generator (`App.tsx`, `EnhancedGeneratedShorts.tsx`, `AIMetadataStudioModal.tsx`, `DownloadModal.tsx`):**
+  - Upload local video or ingest YouTube URL (`yt_dlp` multi-client fallback), score segments via `VideoAnalyzer` (faces/motion/PySceneDetect cuts/Vosk pauses), crop to `9:16` / `16:9` / `1:1` (including Two-Face Split-Screen & Dynamic Face Tracking), optionally burn Vosk captions, and generate Gemini + Apify viral metadata.
+- **ShortLoom Studio Multi-Track Editor (`ClipEditorWindow.tsx`):**
+  - Non-destructive `<base>_proj.json` sidecars, Undo/Redo snapshots, Cross-tab `BroadcastChannel`, Dead Air removal (`/detect-silences`), Freeze Frames (`/create-freeze-frame`), 6 synthesized WAV SFX (`static/sfx/`), Voice Studio Enhance (`loudnorm` + `acompressor`), Auto-Duck (`sidechaincompress`), Text-Behind-Person (`Depth-Anything-V2`), Studio Background Bokeh, Audio Waveform (`showwaves`), Completion Progress Bar, Brand Kits (`/brand-kits`), and 8 Creator Templates (`/templates/<id>/asset`).
+  - **3D Frame Studio B-Roll (`Frame3DModal.tsx`)** & **Blender-style Custom Depth Camera Keyframing (`CustomDepthStudioModal.tsx` / Three.js)**: Turn static frames/photos into 5-layer Telea-inpainted 180° parallax MP4 clips via CUDA/CPU `torch.nn.functional.grid_sample`.
+- **Thumbnail Studio Tool (`ThumbnailStudioTool.tsx`, `thumbnailCanvasRenderer.ts`, `ThumbnailExportModal.tsx`, `ThumbnailRightInspector.tsx`):** Interactive layered canvas editor with YouTube 16:9 & Shorts 9:16 presets, cutouts, outlines, text, and stickers.
+- **Background Remover (`BackgroundRemoverTool.tsx`):** Hybrid Depth Matte + GrabCut / Chroma Key background removal (`/remove-background`), object inpainting (`/inpaint-object`), and image enhancement (`/enhance-image`).
+- **Voice Changer & TTS Templates (`VoiceTemplateTool.tsx`):** Offline Windows SAPI5 text-to-speech and FFmpeg audio pitch/FX voice transformation across 7 templates (`/voice-templates`, `/voice-system-voices`, `/convert-voice`).
+
+---
+
+## 10. Studio Editor Shortcuts & Track Controls
 
 | Input / Shortcut | Scope | Action |
 | --- | --- | --- |
-| `Ctrl + B` (or `Cmd + B`) | Active Track (`Main Track` or `Audio`) | Splits selected video segment **or** selected audio segment at the playhead (`handleSplitAtPlayhead`). |
+| `Ctrl + B` (or `Cmd + B`) | Active Track (`Main Track` or `Audio`) | Splits selected video or audio segment at the playhead (`handleSplitAtPlayhead`). |
 | `Ctrl + M` (or `Cmd + M`) | Main Track / Captions | Merges selected segment/cue with the next segment/cue (`handleMergeNext`). |
-| `Delete` | Selected Track Item | Deletes selected video segment, audio segment, overlay item, or caption cue (`handleDeleteSelected`). |
+| `Delete` | Selected Track Item | Deletes selected video segment, audio segment, overlay item, or caption cue. |
 | `Ctrl + Z` | Global Studio | Undo (`handleUndo`). |
 | `Ctrl + Y` or `Ctrl + Shift + Z` | Global Studio | Redo (`handleRedo`). |
 | `Space` | Global (outside inputs) | Play / Pause video & synced background audio. |
-| Timeline Drag & Resize | All Tracks | Drag clips horizontally across tracks or drag top timeline divider to resize track area height; draggable preview captions & overlays directly on video canvas. |
+| Canvas Direct Manipulation | Captions Studio & Editor | Click, drag, resize handles, snapping guides, and draggable text/media overlays directly over the video frame. |
 
 ---
 
-## 8. Database Schema & Project Persistence
+## 11. Complete SQLite Database Schema (`shortloom_users.db`)
 
-Stored in `backend/shortloom_users.db` (SQLite) initialized automatically on startup by `init_db()`:
+Initialized and safely migrated on startup in `backend/server.py` (`15` application tables):
 
-1. **`users`**: `id`, `email` (unique), `password_hash`, `plan` (`'free'` / `'pro'`), `clips_generated`, `created_at`.
-2. **`clips`**: `id`, `user_email`, `base_filename`, `rendered_filename`, `url`, `srt_url`, `thumbnail_url`, `title`, `description`, `hashtags_json`, `ai_meta_json` (`titles`, `hook_line`, `pinned_comment`, `ai_model`, `tone`, `video_context`, `reference_url`, `trend_insights`, `reference_style`), `category`, `platform`, `aspect_ratio`, `quality`, `emotion_filter`, `duration`, `score`, `captions_added`, `created_at`.
-3. **`trend_cache`**: `cache_key`, `platform`, `category`, `query`, `payload_json`, `updated_at` (caches Apify live niche trends for 6h and reference video scrapes for 12h).
-4. **`brand_kits`**: `id`, `user_email`, `name`, `config_json`, `created_at`.
-5. **`password_resets`**: `id`, `email`, `code`, `expires_at`, `used`.
-6. **Sidecar Project File (`static/clips/<base>_proj.json`)**: Stores live editor state (`base_filename`, `rendered_filename`, `width`, `height`, `duration`, `aspect_ratio`, `cues`, `style`, `trim`, `segments`, `filter`, `adjustments`, `volume`, `bg_music`, `audio_segments`, `music_volume`, `duck_music`, `voice_enhance`, `auto_zoom`, `crop_layout`, `fit_mode`, `depth_blur`, `depth_threshold`, `text_behind`, `retention_overlays`, `text_overlays`, `media_overlays`, `hook_banner`).
+1. **`users`**: `id`, `email` (unique), `password_hash`, `created_at`, `plan`, `clips_generated`, `user_id` (`usr_...`), `full_name`, `account_status` (`Active`/`Suspended`), `email_verified`, `email_verified_at`, `last_login_at`, `last_activity_at`, `token_version`.
+2. **`captions_assets`**: `filename`, `user_id`, `user_email`, `file_size`, `duration`, `created_at` (fail-closed ownership source for `/static/captions_tool/<filename>`).
+3. **`upload_locks`**: `user_email`, `lock_id`, `filename`, `started_at`, `expires_at`, `worker_pid`, `heartbeat_at`.
+4. **`video_jobs`**: `job_id`, `user_email`, `source_filename`, `video_duration`, `file_size`, `status` (`queued`/`processing`/`completed`/`failed`/`cancelled`), `progress`, `stage`, `stage_label`, `error_message`, `created_at`, `started_at`, `completed_at`, `processing_duration_sec`, `idempotency_key`, `worker_pid`, `heartbeat_at`, `result_json`, `user_id`.
+5. **`quota_reservations`**: `id`, `reservation_id`, `job_id`, `user_email`, `quota_date_ist`, `idempotency_key`, `status` (`reserved`/`consumed`/`released`), `created_at`, `updated_at`.
+6. **`pro_waitlist`**: `id`, `waitlist_id` (`WL-...`), `user_id`, `email`, `name`, `requested_features`, `feature_notes`, `source`, `consent_given`, `status`, `admin_notes`, `created_at`, `updated_at`.
+7. **`support_tickets`**: `id`, `ticket_id` (`EH-...`), `user_email`, `name`, `email`, `category`, `subject`, `message`, `rating`, `attachment_path`, `status`, `internal_notes`, `consent_given`, `dedup_hash`, `created_at`, `updated_at`.
+8. **`platform_ratings`**: `id`, `feedback_id` (`FB-...`), `user_email`, `name`, `email`, `rating`, `feedback_text`, `source`, `created_at`.
+9. **`app_settings`**: `setting_key`, `setting_value`, `value_type`, `description`, `updated_at`, `updated_by` (stores both Locked Launch Policy and Enforced Live settings).
+10. **`revoked_tokens`**: `jti`, `user_email`, `token_type`, `expires_at`, `revoked_at`.
+11. **`email_verifications`**: `id`, `user_email`, `code_hash`, `expires_at`, `verified`, `created_at`, `failed_attempts`.
+12. **`password_resets`**: `id`, `email`, `code`, `expires_at`, `used`, `code_hash`, `failed_attempts`.
+13. **`clips`** *(Private Shorts Generator)*: `id`, `user_email`, `base_filename`, `rendered_filename`, `url`, `srt_url`, `title`, `description`, `hashtags_json`, `category`, `platform`, `aspect_ratio`, `quality`, `emotion_filter`, `duration`, `score`, `captions_added`, `created_at`, `thumbnail_url`, `ai_meta_json` (ownership checked for `/static/clips/<filename>`).
+14. **`brand_kits`** *(Private Studio)*: `id`, `user_email`, `name`, `config_json`, `created_at`.
+15. **`trend_cache`** *(Private AI Studio)*: `cache_key`, `platform`, `category`, `query`, `payload_json`, `updated_at`.
+
+*(Plus `<base>_proj.json` sidecar project files alongside rendered Shorts in `backend/static/clips/`.)*
 
 ---
 
-## 9. Complete Backend REST API Reference
+## 12. Complete Backend REST API Reference
 
 ### Health & Authentication
-- `GET /` — Backend status string.
+- `GET /` — Backend status greeting.
 - `GET /health` — Health check JSON.
-- `POST /register` — Create user account (`email`, `password`).
-- `POST /login` — Authenticate and issue `access_token` + `refresh_token`.
-- `POST /refresh-token` — Issue fresh JWT pair from `refresh_token`.
-- `POST /forgot-password` — Generate 6-digit reset code.
-- `POST /reset-password` — Reset password using code.
-- `GET /auth/me` *(JWT)* — Return user profile, plan, `clips_generated`, `quota_limit`.
-- `POST /upgrade-plan` *(JWT)* — Switch plan (`free` / `pro`).
+- `POST /register` — Create account (`full_name`/`name`, `email`, `password`).
+- `POST /login` — Authenticate, update `last_login_at`, set HttpOnly cookie + return JWT pair & profile.
+- `POST /refresh-token` — Rotate `refresh_token` (with revocation check & active status check).
+- `POST /logout` *(JWT)* — Revoke token JTIs in `revoked_tokens` and clear cookies.
+- `POST /forgot-password`, `POST /reset-password` — Hashed reset flow with 5-attempt lockout & `token_version` bump.
+- `POST /auth/send-verification-code`, `POST /auth/verify-email` *(JWT)* — Email verification OTP flow (`503` if SMTP not configured).
+- `GET /auth/me` *(JWT)* — Full account metadata + live alternating IST quota breakdown (`day_number`, `daily_limit`, `used_today`, `remaining_today`, `quota_date_ist`).
+- `POST /upgrade-plan` *(JWT)* — Disabled (`403 PRO_COMING_SOON`; points users to Pro Waitlist).
 
-### Video Ingestion & Clip Generation
-- `POST /upload` *(JWT, rate-limited)* — Upload video file (`async` supported), run `VideoAnalyzer`, crop/watermark/caption, generate Gemini+Apify metadata, save to SQLite & sidecar JSON.
-- `POST /youtube-upload` *(JWT, rate-limited)* — Download YouTube URL via multi-client `yt_dlp` fallback and run the same clip + AI metadata pipeline.
-- `GET /job-status/<job_id>` *(JWT)* — Poll async job `status`, `progress`, `stage_label`, `result`, `error`.
+### Public AI Captions & Subtitle Generator
+- `GET /captions-tool/languages` — List `17` supported languages (`auto`, `te`, `hi`, `ta`, `kn`, `ml`, etc.).
+- `POST /captions-tool/upload` *(JWT)* — Single-lock validated video upload (`<= 90s`, magic bytes, audio track verification) -> registers `captions_assets` + returns single-asset media token.
+- `POST /captions-tool/generate` *(JWT, supports `Idempotency-Key`)* — Atomically reserves IST quota and enqueues bounded Whisper + Transliteration job (`202 Accepted`).
+- `GET /job-status/<job_id>` *(JWT)* — Poll job progress/stage/result (owner-verified).
+- `POST /captions-tool/cancel/<job_id>` *(JWT)* — Cancel active job idempotently and release reserved quota.
+- `POST /captions-tool/convert-mode` *(JWT)* — Switch cues between `phonetic`, `native`, and `translate` modes.
+- `POST /captions-tool/regenerate-segment` *(JWT)* — Re-transcribe/regenerate selected cue range.
+- `POST /captions-tool/export` *(JWT)* — Render WYSIWYG burned-in MP4 (`captions_engine.burn_captions_video`), `.srt`, `.vtt`, or `.txt`/Romanized `.txt`.
+- `GET /static/captions_tool/<filename>` *(Owner Auth / `eh_access_session` Cookie / `?mt=` Token)* — Authenticated owner-only media & caption export delivery.
+- `GET /static/branding/logo-animation.mp4` — Public branding animation video.
 
-### Studio Project, Media Assets & Rendering
-- `GET /clip-project/<filename>` *(JWT)* — Fetch or bootstrap `<base>_proj.json` studio state.
-- `POST /transcribe-clip` *(JWT)* — Run Vosk English speech-to-text on clip and update cues.
-- `POST /render-clip` *(JWT)* — Full multi-pass FFmpeg + optional CUDA depth compositing render (`segments`, `transitions`, 2D transforms, `fit_mode`, `crop_layout`, `depth_blur`, `text_behind`, `hook_banner`, ASS `cues`, `text_overlays`, `media_overlays`, `retention_overlays`, `audio_segments`, `voice_enhance`, `duck_music`).
-- `POST /upload-bg-music` *(JWT)* — Upload custom background audio track (`mp3/wav/m4a/aac/ogg`).
-- `GET /sfx-library` *(JWT)* — List built-in 6-SFX catalog.
-- `POST /upload-overlay` *(JWT)* — Upload PNG/JPG/WEBP/GIF/MP4/MOV/WEBM overlay media.
-- `POST /create-freeze-frame` *(JWT)* — Turn playhead frame into static MP4 clip.
-- `POST /detect-silences` *(JWT)* — FFmpeg `silencedetect` returning non-silent keep segments.
-- `POST /generate-thumbnail` *(JWT)* — Extract & style cover JPG thumbnail + persist `thumbnail_url`.
-- `GET|POST /templates/<template_id>/asset` *(JWT)* — Synthesize/return MP4 preview clip for built-in Creator Template.
-- `GET /brand-kits`, `POST /brand-kits`, `DELETE /brand-kits/<kit_id>` *(JWT)* — CRUD for saved creator Brand Kits.
-- `GET /static/clips/<filename>`, `/static/music/<filename>`, `/static/sfx/<filename>`, `/static/overlays/<filename>` — Static asset serving.
+### Support Center & Pro Waitlist
+- `POST /support/tickets` — Submit Support ticket (optional auth, category, subject, message, optional screenshot attachment, rating, consent, duplicate `dedup_hash` guard).
+- `POST /support/ratings` — Submit standalone 1–5 star feedback rating.
+- `GET /waitlist/pro/status` *(JWT)* — Check authenticated user's existing Pro Waitlist entry.
+- `POST /waitlist/pro` *(JWT, rate-limited)* — Register Pro Launch Waitlist interest with explicit consent.
 
-### 3D Depth & Masking
-- `POST /estimate-depth-map` *(JWT)* — Compute normalized depth map (`Depth-Anything-V2` CUDA/CPU or OpenCV fallback) + Inferno heatmap data URL + engine label.
-- `POST /estimate-depth-mask` *(JWT)* — Return base64 PNG foreground alpha mask, inverse background mask, and depth preview for real-time Text-Behind-Person & Studio Blur preview.
-- `POST /generate-3d-frame` *(JWT)* — Render 5-layer depth-inpainted MP4 video (`1080p`/`720p`, `30`/`60 FPS`) with preset motion or Blender custom keyframes (`_render_3d_parallax_video`).
+### Private Workspace & Admin Dashboard (`@private_workspace_required`)
+- `POST /private-workspace/login` *(rate-limited)* — Verify server-side workspace password hash and issue HttpOnly cookie + `X-Private-Token`.
+- `GET /private-workspace/status`, `POST /private-workspace/logout` — Check or revoke Private Workspace session.
+- `GET /support/admin/tickets`, `PATCH /support/admin/tickets/<ticket_id>`, `GET /support/admin/attachment/<filename>`, `GET /support/admin/export` (`csv`/`xlsx`) — Admin Support Center management.
+- `GET /support/admin/waitlist`, `PATCH /support/admin/waitlist/<waitlist_id>`, `GET /support/admin/waitlist/export` (`csv`/`xlsx`) — Admin Pro Waitlist management.
+- `GET /admin/overview` — Platform KPIs.
+- `GET /admin/analytics` — Time-series registration, job & feature analytics.
+- `GET /admin/users`, `PATCH /admin/users/<user_id>` — Search users & Suspend/Activate accounts.
+- `GET /admin/jobs`, `POST /admin/jobs/<job_id>/recover` — Inspect generation jobs & manually recover stuck jobs/quotas.
+- `GET /admin/quotas` — IST quota ledger per user.
+- `GET /admin/database`, `POST /admin/database/cleanup` — DB table metrics & maintenance cleanup sweep.
+- `GET /admin/system-health` — Hardware, FFmpeg, Whisper cache & runtime config diagnostics.
+- `GET /admin/settings`, `PATCH /admin/settings` — Read/update live operational settings while blocking edits to Locked Launch Policies.
 
-### AI Metadata, Live Apify Trends & Library
-- `GET /ai-models` — List `AI_MODEL_CATALOG` with exact RPM/TPM/RPD limits and `gemini_configured` / `apify_configured` booleans.
-- `POST /trends/live` *(JWT, rate-limited)* — Preview/force-refresh Apify live niche viral hooks/hashtags and optional competitor `reference_url` analysis.
-- `POST /generate-metadata` *(JWT, rate-limited)* — Generate/regenerate Gemini + Apify metadata (`title`, `titles`, `hook_line`, `description`, `hashtags`, `pinned_comment`, `ai_model`, `trend_insights`, `reference_style`) from `video_context` + transcript/cues; updates DB if `clip_id` provided.
-- `PATCH /clips/<clip_id>/metadata` *(JWT)* — Persist inline edits or selected A/B title to SQLite `clips`.
-- `GET /my-clips` *(JWT)* — Return user's saved library clips with parsed `hashtags` and `ai_meta_json`.
-- `DELETE /clips/<clip_id>` *(JWT)* — Delete clip row, MP4 files, and sidecar JSON.
+### Internal Private Studio & Creator Tools (`@token_required` + `@private_workspace_required`)
+- **Shorts Pipeline & Library:** `POST /upload`, `POST /youtube-upload`, `GET /my-clips`, `GET /static/clips/<filename>` *(owner auth + `tpl_*` private gate)*, `PATCH /clips/<clip_id>/metadata`, `DELETE /clips/<clip_id>`, `GET /ai-models`, `POST /trends/live`, `POST /generate-metadata`.
+- **Multi-Track Studio & 3D Depth:** `GET /clip-project/<filename>`, `POST /transcribe-clip`, `POST /render-clip`, `POST /upload-bg-music`, `GET /sfx-library`, `POST /upload-overlay`, `POST /create-freeze-frame`, `POST /detect-silences`, `POST /generate-thumbnail`, `POST /save-thumbnail-image`, `GET|POST /templates/<template_id>/asset`, `GET|POST /brand-kits`, `DELETE /brand-kits/<kit_id>`, `POST /estimate-depth-map`, `POST /estimate-depth-mask`, `POST /generate-3d-frame`, `/static/music/*`, `/static/sfx/*`, `/static/overlays/*`.
+- **Background Remover & Voice Studio:** `POST /remove-background`, `POST /inpaint-object`, `POST /enhance-image`, `GET /voice-templates`, `GET /voice-system-voices`, `POST /convert-voice`.
 
 ---
 
-## 10. Configuration, Directory Structure & Running Locally
+## 13. Configuration, Directory Structure & Running Locally
 
 ### Repository Structure
 ```text
 shortloom/
-├── PROJECT_END_TO_END.md
-├── DEPLOYMENT.md
-├── MVP_FEATURES.md
+├── PROJECT_END_TO_END.md            # This complete system reference
+├── EDITORSHALL_DEPLOYMENT.md        # Production deployment guide for EditorsHall
+├── DEPLOYMENT.md / MVP_FEATURES.md / README.md / Read.md / shortloom_interview_prep.md
 ├── backend/
-│   ├── .env                         # GEMINI_API_KEY, APIFY_API_TOKEN, JWT_SECRET_KEY, HUGGING_FACE_API_KEY
+│   ├── .env                         # Runtime secrets (not committed)
+│   ├── .env.production.example      # Production env template (SECRET_KEY, PRIVATE_WORKSPACE_PASSWORD_HASH, ALLOWED_ORIGINS, etc.)
 │   ├── requirements.txt
-│   ├── server.py                    # Flask backend + CV/Vosk/Depth/FFmpeg/Gemini+Apify pipelines
-│   ├── shortloom_users.db           # SQLite DB (users, clips, trend_cache, brand_kits, password_resets)
-│   ├── shortloom_watermark.png      # Watermark asset
-│   ├── vosk-model-small-en-us-0.15/ # Offline English Vosk model
-│   ├── uploads/                     # Temporary source uploads / yt-dlp downloads
-│   └── static/                      # clips/ (+ *_proj.json), music/, sfx/, overlays/
+│   ├── server.py                    # Flask API, Auth, Quotas, Worker Pool, Admin endpoints & Private Studio pipelines
+│   ├── captions_engine.py           # Offline Whisper + Phonetic Transliteration + ASS/FFmpeg/SRT/VTT/TXT exporter
+│   ├── media_guard.py               # Magic bytes, MIME, stream probe & 90s duration validation
+│   ├── support_xlsx.py              # Zero-dependency OOXML .xlsx generator
+│   ├── shortloom_users.db           # SQLite DB (15 tables)
+│   ├── fonts/                       # 48 local Google Font .ttf files for WYSIWYG ASS/FFmpeg rendering
+│   ├── vosk-model-small-en-us-0.15/ # Offline Vosk EN model (Private Shorts pipeline)
+│   ├── uploads/ & static/           # captions_tool/, clips/, music/, sfx/, overlays/, support attachments
+│   └── venv/                        # Python virtual environment
 └── frontend/
-    ├── package.json
+    ├── package.json                 # React 19, Vite 6, Tailwind, Three.js, Framer Motion, Lucide
     ├── vite.config.js
     └── src/
-        ├── App.tsx                  # Auth shell, Upload/YouTube modals, VideoProcessingOptions, Library, Batch Queue
-        ├── auth.ts                  # API_BASE_URL (default http://localhost:5000) & JWT auto-refresh helper
-        ├── analytics.ts             # Local event analytics tracking
-        ├── types/ai.ts              # Shared AIModelOption, TrendInsights, ReferenceStyle, DEFAULT_AI_MODELS
+        ├── App.tsx                  # Auth gate, Navigation, Account & Usage modal, /support & /admin routers, Private Shorts Studio shell
+        ├── auth.ts                  # API_BASE_URL, JWT auto-refresh, credentials cookies, X-Private-Token storage
+        ├── assets/                  # editoshall logo.png, aboutme.png (CAK branding), etc.
+        ├── types/
+        │   ├── ai.ts                # AI model catalog types (Private Studio)
+        │   ├── captionPresets.ts    # 31 Creator Style Presets + CaptionStyleConfig
+        │   └── thumbnailTemplates.ts
+        ├── utils/                   # pdfExport.ts, proceduralStudioAssets.ts, thumbnailCanvasRenderer.ts
         └── components/
             ├── AuthSplitScreen.tsx
-            ├── EnhancedGeneratedShorts.tsx
-            ├── AIMetadataStudioModal.tsx
-            ├── ClipEditorWindow.tsx
-            ├── Frame3DModal.tsx
-            ├── CustomDepthStudioModal.tsx
-            ├── TemplateLibraryModal.tsx
-            ├── ThumbnailModal.tsx
-            └── DownloadModal.tsx
+            ├── ToolsHubPage.tsx             # EditorsHall Creator Tools homepage + Private Workspace banner
+            ├── CaptionsGeneratorTool.tsx    # Flagship AI Captions & Subtitle studio
+            ├── CaptionOverlayPreview.tsx    # Interactive drag/resize/snap canvas + aspect-ratio preview
+            ├── CaptionPresetsLibraryModal.tsx
+            ├── CaptionsWelcomeSupportPopup.tsx
+            ├── PremiumSlider.tsx
+            ├── ProWaitlistModal.tsx
+            ├── SupportCenterPage.tsx
+            ├── StarRating.tsx
+            ├── PrivateWorkspaceAuthModal.tsx
+            ├── PrivateAdminDashboard.tsx    # 11-section administrator control room
+            ├── PrivateSupportManager.tsx
+            ├── ClipEditorWindow.tsx         # Private Multi-Track Studio
+            ├── Frame3DModal.tsx / CustomDepthStudioModal.tsx / TemplateLibraryModal.tsx
+            ├── ThumbnailStudioTool.tsx / ThumbnailModal.tsx / ThumbnailExportModal.tsx / ThumbnailRightInspector.tsx
+            ├── BackgroundRemoverTool.tsx / VoiceTemplateTool.tsx
+            └── EnhancedGeneratedShorts.tsx / AIMetadataStudioModal.tsx / DownloadModal.tsx
 ```
 
 ### Environment Variables (`backend/.env`)
-- `GEMINI_API_KEY` — Google AI Studio key powering `Gemini 3.5/3.1/2.5/3` and `Gemma 4` models.
-- `APIFY_API_TOKEN` — Apify token powering live YouTube Shorts / TikTok / Instagram hashtag trends and Reference URL style scraping.
-- `JWT_SECRET_KEY` — Secret key for signing `HS256` JWT tokens (falls back to runtime-generated secret if omitted).
-- `HUGGING_FACE_API_KEY` *(optional)* — Legacy fallback for `Mistral-7B-Instruct-v0.2` if Gemini is unconfigured.
+- `SECRET_KEY` (or `JWT_SECRET_KEY`) — Strong secret for signing JWT user tokens and Private Workspace tokens.
+- `PRIVATE_WORKSPACE_PASSWORD_HASH` *(recommended for production)* or `PRIVATE_WORKSPACE_PASSWORD` *(local fallback)* — Server-side credential protecting Private Workspace & Admin routes.
+- `ALLOWED_ORIGINS` — Comma-separated CORS origins (defaults locally to `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:3000`).
+- `FLASK_DEBUG` — Must be `false` in production.
+- `COOKIE_SECURE` — Set `true` behind HTTPS in production.
+- `GEMINI_API_KEY` — Optional Google AI Studio key (used only if `allow_cloud_asr=true` or in Private Shorts Metadata Studio).
+- `APIFY_API_TOKEN` / `HUGGING_FACE_API_KEY` — Optional keys for Private Shorts Generator trend scraping / HuggingFace fallback.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` — Optional SMTP config for outbound email verification / reset codes (`ALLOW_DEV_RESET_CODE` / `ALLOW_DEV_EMAIL_CODE` default `false`).
 
 ### Local Launch Commands (Windows PowerShell)
 - **Backend (`http://localhost:5000`):**
   ```powershell
-  cd "c:\Users\ANIL KUMAR\OneDrive\Desktop\shortloom\backend"
+  cd "C:\Users\ANIL KUMAR\OneDrive\Desktop\shortloom\backend"
   .\venv\Scripts\python.exe server.py
   ```
 - **Frontend (`http://localhost:5173`):**
   ```powershell
-  cd "c:\Users\ANIL KUMAR\OneDrive\Desktop\shortloom\frontend"
+  cd "C:\Users\ANIL KUMAR\OneDrive\Desktop\shortloom\frontend"
   npm run dev
   ```
+
+---
+
+## 14. Deployment Readiness & Upcoming Scope
+
+- **Verified through Phase 7.1:** All automated suites (Phase 1 Upload Guard, Phase 2 IST Alternating Quotas, Phase 3 Auth/Suspension/Revocation, Phase 4 Media Privacy & Pro Waitlist, Phase 5 Demo Removal, Phase 6 Admin Dashboard, Phase 7 Reliability & Cleanup, Phase 7.1 Restart/Cancel/Timeout Recovery, Support Center & XLSX Exports) and live isolated headless Chrome E2E verification (`PHASE_7_1_BROWSER_E2E_ALL_PASSED`) have been verified.
+- **Architectural Constraint for Multi-Instance Scaling:** The current `ThreadPoolExecutor(max_workers=2)` worker pool is designed for a **single-instance beta deployment**. Horizontal multi-instance scaling will require migrating background execution to an external distributed job queue (e.g., Redis + Celery/RQ) and shared object storage.
+- **Upcoming / Planned Next Phases:**
+  - **Phase 8 (Planned):** Production hosting deployment configuration + `@vercel/analytics` integration.
+  - **Phase 9–10 (Planned):** Production security audit, automated DB backups, monitoring, and controlled public beta rollout.

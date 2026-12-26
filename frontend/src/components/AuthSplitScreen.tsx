@@ -13,10 +13,10 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import myPhoto from "../assets/myphoto.jpg";
+import myPhoto from "../assets/myphoto.jpg.png";
+import editorsHallLogo from "../assets/editoshall logo.png";
 import {
   login,
-  demoLogin,
   register,
   storeTokens,
   requestPasswordReset,
@@ -27,35 +27,6 @@ interface AuthSplitScreenProps {
   onLogin?: (token: string) => void;
   onClose?: () => void;
 }
-
-const ShortLoomMark: React.FC<{ className?: string }> = ({ className = "w-7 h-7" }) => (
-  <svg viewBox="0 0 36 36" fill="none" className={className} aria-hidden="true">
-    <defs>
-      <linearGradient id="slGradA" x1="4" y1="4" x2="32" y2="32" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#60A5FA" />
-        <stop offset="50%" stopColor="#A855F7" />
-        <stop offset="100%" stopColor="#EC4899" />
-      </linearGradient>
-      <linearGradient id="slGradB" x1="32" y1="6" x2="6" y2="30" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#38BDF8" />
-        <stop offset="100%" stopColor="#F472B6" />
-      </linearGradient>
-    </defs>
-    <path
-      d="M11 8.5C15.5 5 22.5 5.8 25.5 10.2C27.9 13.7 26.2 18.2 21.8 19.6L14.2 22C10.5 23.2 9.4 27.1 12.2 29.8C15.7 33.1 22.6 32.3 26.8 28.4"
-      stroke="url(#slGradA)"
-      strokeWidth="4.2"
-      strokeLinecap="round"
-    />
-    <path
-      d="M25 27.5C20.5 31 13.5 30.2 10.5 25.8C8.1 22.3 9.8 17.8 14.2 16.4L21.8 14C25.5 12.8 26.6 8.9 23.8 6.2"
-      stroke="url(#slGradB)"
-      strokeWidth="3.2"
-      strokeLinecap="round"
-      opacity="0.9"
-    />
-  </svg>
-);
 
 const WAVEFORM_BARS = [
   28, 52, 40, 76, 60, 88, 45, 70, 92, 54, 65, 80, 38, 72, 95, 62, 48, 84, 58, 42, 68, 50,
@@ -111,33 +82,9 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
     } catch (err: any) {
       setError(
         err?.message ||
-          err?.response?.data?.error ||
-          err?.response?.data?.message ||
-          "Login failed. Please try again."
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleDemoLogin = async () => {
-    setLoading(true);
-    setError(null);
-    setSuccess(null);
-    setOauthNotice(null);
-    try {
-      const res = await demoLogin();
-      setSuccess("Demo login successful!");
-      if (res.access_token && res.refresh_token) {
-        storeTokens({ access_token: res.access_token, refresh_token: res.refresh_token });
-        if (onLogin) onLogin(res.access_token);
-        setShow(false);
-      }
-    } catch (err: any) {
-      setError(
-        err?.message ||
-          err?.response?.data?.error ||
-          "Demo login failed. Ensure backend server is running."
+        err?.response?.data?.error ||
+        err?.response?.data?.message ||
+        "Login failed. Please try again."
       );
     } finally {
       setLoading(false);
@@ -163,9 +110,9 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
     } catch (err: any) {
       setError(
         err?.message ||
-          err?.response?.data?.error ||
-          err?.response?.data?.message ||
-          "Registration failed. Please try again."
+        err?.response?.data?.error ||
+        err?.response?.data?.message ||
+        "Registration failed. Please try again."
       );
     } finally {
       setLoading(false);
@@ -217,7 +164,7 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
     setError(null);
     setSuccess(null);
     setOauthNotice(
-      `${provider} OAuth is not configured in local dev — please sign in or sign up with email below.`
+      `${provider} sign-in is not yet enabled — please sign in or create an account with email below.`
     );
   };
 
@@ -254,9 +201,13 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
         />
 
         {/* Brand Header */}
-        <div className="relative z-10 flex items-center gap-2.5 mb-7">
-          <ShortLoomMark className="w-8 h-8" />
-          <span className="text-2xl font-bold tracking-tight text-white">ShortLoom.ai</span>
+        <div className="relative z-10 flex items-center gap-3 mb-7">
+          <img
+            src={editorsHallLogo}
+            alt="EditorsHall"
+            className="w-9 h-9 rounded-xl object-contain shadow-lg ring-1 ring-white/10"
+          />
+          <span className="text-2xl font-bold tracking-tight text-white">EditorsHall</span>
         </div>
 
         {/* Center Phone Mockup + Floating Studio Badges */}
@@ -352,13 +303,13 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
         {/* Hero Copy */}
         <div className="relative z-10 text-center max-w-md mt-7 space-y-3">
           <h2 className="text-[32px] leading-[1.15] font-extrabold tracking-tight text-white">
-            Long video into viral shorts.
+            AI Captions &amp; Subtitles.
             <br />
-            In seconds.
+            Built for Creators.
           </h2>
           <p className="text-sm text-gray-400 leading-relaxed">
-            AI-powered platform that extracts highlights, transcribes, and formats your footage
-            for YouTube Shorts, Reels &amp; TikTok.
+            EditorsHall converts multilingual speech into synchronized phonetic Romanized captions,
+            styled with 30 creator presets and WYSIWYG aspect-ratio export.
           </p>
         </div>
 
@@ -366,8 +317,8 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
         <div className="relative z-10 mt-6 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/[0.05] border border-white/10 text-xs text-gray-300 shadow-lg">
           <Clock className="w-3.5 h-3.5 text-purple-400" />
           <span>
-            Saved our editing team 14+ hours per week —{" "}
-            <strong className="font-medium text-gray-200">Creator Studio</strong>
+            Synchronized captions in seconds —{" "}
+            <strong className="font-medium text-gray-200">EditorsHall Studio</strong>
           </span>
         </div>
       </div>
@@ -377,23 +328,27 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
         <div className="w-full max-w-[420px] rounded-2xl bg-[#161822] border border-white/[0.08] shadow-[0_24px_80px_rgba(0,0,0,0.65)] p-7 sm:p-9">
           {/* Card Brand Header */}
           <div className="flex flex-col items-center text-center mb-6">
-            <div className="flex items-center gap-2 mb-3">
-              <ShortLoomMark className="w-6 h-6" />
-              <span className="text-lg font-bold tracking-tight text-white">ShortLoom</span>
+            <div className="flex items-center gap-2.5 mb-3">
+              <img
+                src={editorsHallLogo}
+                alt="EditorsHall Logo"
+                className="h-9 w-auto object-contain rounded-lg"
+              />
+              <span className="text-lg font-bold tracking-tight text-white">EditorsHall</span>
             </div>
             <h1 className="text-2xl font-bold text-white tracking-tight">
               {mode === "login"
                 ? "Welcome back"
                 : mode === "register"
-                ? "Create your account"
-                : "Reset password"}
+                  ? "Create your account"
+                  : "Reset password"}
             </h1>
             <p className="text-xs sm:text-sm text-gray-400 mt-1">
               {mode === "login"
-                ? "Sign in to start creating viral clips"
+                ? "Sign in to open the AI Captions Studio"
                 : mode === "register"
-                ? "Start generating AI shorts in seconds"
-                : "Recover access to your ShortLoom workspace"}
+                  ? "Start generating synchronized captions in seconds"
+                  : "Recover access to your EditorsHall workspace"}
             </p>
           </div>
 
@@ -527,16 +482,6 @@ const AuthSplitScreen: React.FC<AuthSplitScreenProps> = ({ onLogin, onClose }) =
                   />
                   <span className="text-xs text-gray-300">Keep me signed in</span>
                 </label>
-
-                <button
-                  type="button"
-                  onClick={handleDemoLogin}
-                  disabled={loading}
-                  className="w-full py-2.5 rounded-xl font-semibold text-sm text-sky-200 bg-[#1E202B] hover:bg-[#272A38] border border-sky-400/35 hover:border-sky-400/60 transition flex items-center justify-center gap-2 disabled:opacity-60"
-                >
-                  <Sparkles className="w-4 h-4 text-sky-400" />
-                  <span>{loading ? "Signing in..." : "Demo Login"}</span>
-                </button>
 
                 <button
                   type="submit"
